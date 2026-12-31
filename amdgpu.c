@@ -121,6 +121,12 @@
 
 /* Indirect buffer: 64 KiB of packets, submitted as one chunk. */
 #define IB_DWORDS (16 * 1024)
+/* Solid-colour fill source cache.  One 64 KiB contiguous BO per colour is
+ * filled once with SDMA CONST_FILL; partial-width rectangles then become a
+ * single COPY_LINEAR_SUBWIN with src_pitch=4 (rows overlap inside the solid
+ * buffer), instead of one CONST_FILL packet per destination row. */
+#define SOLID_FILL_BYTES 65536u
+#define SOLID_FILL_MAX 16u
 /* Buffers referenced by one submission (the IB itself is added separately). */
 #define IB_BOS 64
 #define FENCE_TIMEOUT_NS 2000000000ull
@@ -192,6 +198,7 @@
 #define COMPUTE_SCALED_MIN_PIXELS 16384u
 
 struct amdgpu_buffer;
+struct solid_fill;
 
 struct amdgpu_ib {
 	amdgpu_bo_handle bo;
@@ -242,6 +249,7 @@ struct amdgpu_ctx {
 	uint64_t scaled_shader_va;
 	struct amdgpu_buffer *bos[IB_BOS];
 	unsigned nbos;
+	struct solid_fill *solids[SOLID_FILL_MAX];
 	/* Transfers queued since the last drain NOP (ordering.md): SDMA
 	 * transfers may overlap, so a new transfer that depends on one of
 	 * these needs a NOP first. */
@@ -305,6 +313,13 @@ struct amdgpu_buffer {
 	pixman_region32_t damage;
 	bool has_shadow;
 	bool damage_whole;
+};
+
+struct solid_fill {
+	uint32_t color;
+	amdgpu_va_handle va_handle;
+	uint64_t va;
+	struct amdgpu_buffer buf;
 };
 
 #define BUFFER_IMPLEMENTS_FLUSH
@@ -960,6 +975,15 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		free_bo(context->shader_bo, context->shader_va_handle,
 		        SHADER_BO_SIZE, context->shader_va);
 	}
+	for (unsigned i = 0; i < SOLID_FILL_MAX; ++i) {
+		struct solid_fill *solid = context->solids[i];
+
+		if (!solid)
+			continue;
+		free_bo(solid->buf.bo, solid->va_handle,
+		        SOLID_FILL_BYTES, solid->va);
+		free(solid);
+	}
 	ib_slot_fini(&context->cib);
 	ib_slot_fini(&context->sib);
 	if (context->syncobj)
@@ -1202,6 +1226,49 @@ emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
 		bytes -= n;
 	}
 	return true;
+}
+
+static struct solid_fill *
+solid_fill_get(struct amdgpu_ctx *context, uint32_t color)
+{
+	struct solid_fill *solid;
+	unsigned i;
+
+	for (i = 0; i < SOLID_FILL_MAX; ++i) {
+		solid = context->solids[i];
+		if (solid && solid->color == color)
+			return solid;
+	}
+	for (i = 0; i < SOLID_FILL_MAX; ++i)
+		if (!context->solids[i])
+			break;
+	if (i == SOLID_FILL_MAX)
+		return NULL;
+	solid = calloc(1, sizeof(*solid));
+	if (!solid)
+		return NULL;
+	solid->color = color;
+	memset(&solid->buf, 0, sizeof(solid->buf));
+	if (!alloc_bo(context, SOLID_FILL_BYTES, 4096,
+	              AMDGPU_GEM_DOMAIN_GTT, 0,
+	              &solid->buf.bo, &solid->va_handle, &solid->va)) {
+		free(solid);
+		return NULL;
+	}
+	solid->buf.va = solid->va;
+	solid->buf.has_shadow = false;
+	solid->buf.imported = false;
+	if (!emit_fill(context, &solid->buf, solid->va,
+	               SOLID_FILL_BYTES, color)) {
+		free_bo(solid->buf.bo, solid->va_handle,
+		        SOLID_FILL_BYTES, solid->va);
+		free(solid);
+		return NULL;
+	}
+	/* The first copy must not read the source before the fill retires. */
+	transfer_note(context, 0, 0, solid->va, solid->va + SOLID_FILL_BYTES);
+	context->solids[i] = solid;
+	return solid;
 }
 
 /*
@@ -2102,20 +2169,35 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 		uint64_t end = rows ? base + (uint64_t)height * pitch
 		                    : base + (uint64_t)(height - 1) * pitch +
 		                      (uint64_t)width * 4;
+		/* With src_pitch=4 the source rows overlap, so a solid source of
+		 * width + height pixels suffices for any rectangle. */
+		uint64_t src_span = (uint64_t)width * 4 +
+		                    (uint64_t)(height - 1) * 4;
+		struct solid_fill *solid = NULL;
 
-		ok = fill_rect_begin(context, dst, base, end);
-		if (ok) {
-			if (rows) {
+		if (rows) {
+			ok = fill_rect_begin(context, dst, base, end);
+			if (ok) {
 				/* Whole rows: one contiguous fill. */
 				ok = emit_fill(context, dst, base,
 				               pitch * height, color);
-			} else {
+				transfer_note(context, 0, 0, base, end);
+			}
+		} else if (height >= 3 && src_span <= SOLID_FILL_BYTES &&
+		           (solid = solid_fill_get(context, color))) {
+			/* One copy rect instead of height CONST_FILL packets. */
+			ok = emit_rect(context, &solid->buf, solid->va, 4, height,
+			               dst, base, pitch, dst->base.base.height,
+			               width, height);
+		} else {
+			ok = fill_rect_begin(context, dst, base, end);
+			if (ok) {
 				for (row = 0; row < height && ok; ++row)
 					ok = emit_fill_packet(context, dst,
 					    base + (uint64_t)row * pitch,
 					    width * 4, color);
+				transfer_note(context, 0, 0, base, end);
 			}
-			transfer_note(context, 0, 0, base, end);
 		}
 	}
 	if (!ok)
