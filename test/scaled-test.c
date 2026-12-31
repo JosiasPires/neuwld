@@ -208,6 +208,10 @@ run_with_env(int compute_on)
 
 	setenv("WLD_DRM_DRIVER", "amdgpu", 1);
 	setenv("WLD_AMDGPU_COMPUTE", compute_on ? "1" : "0", 1);
+	/* These tests exercise the compute path even for small test areas; the
+	 * production min-pixel threshold is tested by the Phase 5 scenes. */
+	setenv("WLD_AMDGPU_MIN_PIXELS", "0", 1);
+	setenv("WLD_AMDGPU_SCALED_MIN_PIXELS", "0", 1);
 	fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		printf("skip: %s\n", strerror(errno));
