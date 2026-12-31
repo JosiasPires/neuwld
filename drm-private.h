@@ -33,6 +33,9 @@ struct drm_driver {
 	struct wld_context *(*create_context)(int drm_fd);
 };
 
+#if WITH_DRM_AMDGPU
+extern const struct drm_driver amdgpu_drm_driver;
+#endif
 #if WITH_DRM_INTEL
 extern const struct drm_driver intel_drm_driver;
 #endif

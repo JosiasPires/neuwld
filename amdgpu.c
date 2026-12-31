@@ -1,0 +1,785 @@
+/* wld: amdgpu.c
+ *
+ * 2D acceleration on the SDMA 4.x engine of AMD GPUs, without Mesa, OpenGL,
+ * Vulkan or GBM: fills are SDMA_PKT_CONSTANT_FILL packets and rectangle
+ * copies are SDMA_PKT_COPY_LINEAR_SUBWIN packets, written into an indirect
+ * buffer submitted through libdrm_amdgpu. Blending and text stay on the
+ * existing CPU paths (wld_blend_region, default_draw_text), which work
+ * because every buffer here is a linear, cached, CPU-mappable GTT buffer.
+ *
+ * Packet layouts and IB rules come from (see test/sdma-test.c for the
+ * isolated probe of the same encoders):
+ *
+ * - drivers/gpu/drm/amd/amdgpu/vega10_sdma_pkt_open.h
+ *     SDMA_OP_* / SDMA_SUBOP_* (lines 26-62)
+ *     SDMA_PKT_COPY_LINEAR_SUBWIN, SDMA_PKT_CONSTANT_FILL, SDMA_PKT_NOP
+ * - drivers/gpu/drm/amd/amdgpu/sdma_v4_0.c
+ *     sdma_v4_0_ring_emit_ib(): IB ends on an 8 DW boundary, base 32-byte
+ *     aligned; emit_fill_buffer()/emit_copy_buffer() count = bytes - 1
+ * - GPUOpen-Drivers/pal gfx10DmaCmdBuffer.cpp
+ *     WriteFillMemoryCmd(): fillsize 2 (dword), count = bytes - 1
+ *     WriteCopyImageLinearToLinearCmd(): elementsize = log2(4), row pitch
+ *     and slice pitch in elements - 1, rect = w/h in elements - 1
+ * - ROCm/ROCR-Runtime amd_blit_sdma.cpp: same, from the user-space side
+ * - ROCm/hrx-system docs/reference/amd/gpu/sdma/{fill,rectangular-copy,
+ *   ordering}.md: count-minus-one, overlap is not memmove, one-DWORD NOP
+ *   drains dependent transfers
+ * - aros-development-team/AROS#2138 amdgpu_2d.c: the same shape of driver
+ *
+ * What this file does not do yet (phases 3 and 4 of the project): exporting
+ * and importing PRIME/dma-buf buffers, advertising DRM_FORMAT_MOD_LINEAR
+ * through query_modifiers, and sync_file fences.
+ */
+
+#include "drm-private.h"
+#include "drm.h"
+#include "wld-private.h"
+
+#include <amdgpu.h>
+#include <amdgpu_drm.h>
+
+#include <stdlib.h>
+#include <string.h>
+
+/* SDMA 4.x opcodes: vega10_sdma_pkt_open.h lines 26-62. */
+#define SDMA_OP_NOP 0
+#define SDMA_OP_COPY 1
+#define SDMA_OP_CONST_FILL 11
+#define SDMA_SUBOP_COPY_LINEAR_SUB_WIND 4
+
+/* CONSTANT_FILL dword 0: fillsize at bits 31:30, 2 = dword fill (PAL
+ * WriteFillMemoryCmd sets it; the count low two bits are then ignored). */
+#define SDMA_CONST_FILL_DW (SDMA_OP_CONST_FILL | (2u << 30))
+
+/* COPY_LINEAR_SUBWIN dword 0: op 1, sub_op 4, elementsize at bits 31:29,
+ * 2 = log2(4 bytes) for 32-bit pixels. */
+#define SDMA_COPY_SUBWIN \
+	(SDMA_OP_COPY | (SDMA_SUBOP_COPY_LINEAR_SUB_WIND << 8) | (2u << 29))
+
+/* SDMA 4.0 counts are 22 bits wide: 4 MiB - 1 bytes for a copy, 4 MiB - 4
+ * for a dword fill (PAL GFX10 caps). */
+#define FILL_MAX ((1u << 22) - 4u)
+
+/* rect_x and rect_y are 14-bit element counts minus one. */
+#define RECT_MAX 0x4000u
+
+/* Indirect buffer: 64 KiB of packets, submitted as one chunk. */
+#define IB_DWORDS (16 * 1024)
+/* Buffers referenced by one submission (the IB itself is added separately). */
+#define IB_BOS 64
+#define FENCE_TIMEOUT_NS 2000000000ull
+
+struct amdgpu_buffer;
+
+struct amdgpu_ctx {
+	struct wld_context base;
+	int fd;
+	amdgpu_device_handle dev;
+	amdgpu_context_handle cs;
+	amdgpu_bo_handle ib_bo;
+	amdgpu_va_handle ib_va_handle;
+	uint64_t ib_va;
+	uint32_t *ib;
+	uint32_t ib_cdw;
+	amdgpu_bo_handle bos[IB_BOS];
+	unsigned nbos;
+	/* Set when a submission failed or timed out: every later fill/copy
+	 * takes the CPU path instead. */
+	bool broken;
+};
+
+struct amdgpu_renderer {
+	struct wld_renderer base;
+	struct amdgpu_ctx *context;
+	struct amdgpu_buffer *target;
+};
+
+struct amdgpu_buffer {
+	struct buffer base;
+	struct amdgpu_ctx *context;
+	amdgpu_bo_handle bo;
+	amdgpu_va_handle va_handle;
+	uint64_t va;
+	size_t size;
+};
+
+#include "interface/buffer.h"
+#include "interface/context.h"
+#include "interface/renderer.h"
+#define DRM_DRIVER_NAME amdgpu
+#define DRM_DRIVER_REQUIRES_PCI true
+#include "interface/drm.h"
+IMPL(amdgpu_ctx, wld_context)
+IMPL(amdgpu_renderer, wld_renderer)
+IMPL(amdgpu_buffer, wld_buffer)
+
+static bool context_flush(struct amdgpu_ctx *context);
+
+static void
+report(const char *what, int ret)
+{
+	fprintf(stderr, "wld: amdgpu: %s: %s (%d)\n", what, strerror(-ret),
+	        ret);
+}
+
+/**** Buffers and GPU address space ****/
+
+static bool
+alloc_bo(struct amdgpu_ctx *context, size_t size, uint64_t alignment,
+         amdgpu_bo_handle *bo, amdgpu_va_handle *va_handle, uint64_t *addr)
+{
+	struct amdgpu_bo_alloc_request request = { 0 };
+	size_t rounded = (size + 4095) & ~(size_t)4095;
+	uint64_t va = 0;
+	int ret;
+
+	ret = amdgpu_va_range_alloc(context->dev, amdgpu_gpu_va_range_general,
+	                            rounded, alignment, 0, &va, va_handle,
+	                            0);
+	if (ret) {
+		report("amdgpu_va_range_alloc", ret);
+		*va_handle = NULL;
+		return false;
+	}
+
+	/* GTT without AMDGPU_GEM_CREATE_CPU_GTT_USWC: the CPU mapping is
+	 * cached, so the CPU render paths (blend, text, map) are fast and
+	 * GPU writes are coherent on x86. */
+	request.alloc_size = rounded;
+	request.phys_alignment = alignment;
+	request.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
+	request.flags = 0;
+	ret = amdgpu_bo_alloc(context->dev, &request, bo);
+	if (ret) {
+		report("amdgpu_bo_alloc", ret);
+		*bo = NULL;
+		goto error_va;
+	}
+
+	ret = amdgpu_bo_va_op(*bo, 0, rounded, va,
+	                      AMDGPU_VM_PAGE_READABLE |
+	                      AMDGPU_VM_PAGE_WRITEABLE,
+	                      AMDGPU_VA_OP_MAP);
+	if (ret) {
+		report("amdgpu_bo_va_op", ret);
+		goto error_bo;
+	}
+
+	*addr = va;
+	return true;
+
+error_bo:
+	amdgpu_bo_free(*bo);
+	*bo = NULL;
+error_va:
+	amdgpu_va_range_free(*va_handle);
+	*va_handle = NULL;
+	return false;
+}
+
+static void
+free_bo(amdgpu_bo_handle bo, amdgpu_va_handle va_handle, size_t size,
+        uint64_t va)
+{
+	size_t rounded = (size + 4095) & ~(size_t)4095;
+
+	amdgpu_bo_va_op(bo, 0, rounded, va, 0, AMDGPU_VA_OP_UNMAP);
+	amdgpu_bo_free(bo);
+	amdgpu_va_range_free(va_handle);
+}
+
+/**** DRM driver ****/
+
+bool
+driver_device_supported(uint32_t vendor_id, uint32_t device_id)
+{
+	(void)device_id;
+	return vendor_id == 0x1002;
+}
+
+struct wld_context *
+driver_create_context(int drm_fd)
+{
+	struct amdgpu_ctx *context;
+	struct drm_amdgpu_info_hw_ip hw_ip = { 0 };
+	uint32_t major, minor;
+	int ret;
+
+	if (!(context = calloc(1, sizeof *context)))
+		return NULL;
+	context_initialize(&context->base, &wld_context_impl);
+	context->fd = drm_fd;
+
+	if (amdgpu_device_initialize(drm_fd, &major, &minor,
+	                             &context->dev) != 0) {
+		free(context);
+		return NULL;
+	}
+
+	ret = amdgpu_query_hw_ip_info(context->dev, AMDGPU_HW_IP_DMA, 0,
+	                              &hw_ip);
+	if (ret || hw_ip.hw_ip_version_major != 4 ||
+	    !(hw_ip.available_rings & 1)) {
+		/* Only SDMA 4.x packets are implemented here. Claiming a
+		 * device we cannot drive would stop drm.c from trying the
+		 * drivers behind us. */
+		fprintf(stderr, "wld: amdgpu: SDMA %u.%u (rings %#x) is "
+		        "not SDMA 4.x with a ring; not taking the device\n",
+		        hw_ip.hw_ip_version_major, hw_ip.hw_ip_version_minor,
+		        hw_ip.available_rings);
+		goto error;
+	}
+
+	if ((ret = amdgpu_cs_ctx_create(context->dev, &context->cs))) {
+		report("amdgpu_cs_ctx_create", ret);
+		context->cs = NULL;
+		goto error;
+	}
+
+	if (!alloc_bo(context, IB_DWORDS * sizeof(uint32_t), 4096,
+	              &context->ib_bo, &context->ib_va_handle,
+	              &context->ib_va))
+		goto error;
+
+	if ((ret = amdgpu_bo_cpu_map(context->ib_bo,
+	                             (void **)&context->ib))) {
+		report("amdgpu_bo_cpu_map", ret);
+		context->ib = NULL;
+		goto error;
+	}
+
+	return &context->base;
+
+error:
+	if (context->ib)
+		amdgpu_bo_cpu_unmap(context->ib_bo);
+	if (context->ib_bo)
+		free_bo(context->ib_bo, context->ib_va_handle,
+		        IB_DWORDS * sizeof(uint32_t), context->ib_va);
+	if (context->cs)
+		amdgpu_cs_ctx_free(context->cs);
+	if (context->dev)
+		amdgpu_device_deinitialize(context->dev);
+	free(context);
+	return NULL;
+}
+
+/**** Context ****/
+
+struct wld_renderer *
+context_create_renderer(struct wld_context *base)
+{
+	struct amdgpu_ctx *context = amdgpu_ctx(base);
+	struct amdgpu_renderer *renderer;
+
+	if (!(renderer = calloc(1, sizeof *renderer)))
+		return NULL;
+
+	renderer_initialize(&renderer->base, &wld_renderer_impl);
+	renderer->context = context;
+
+	return &renderer->base;
+}
+
+struct buffer *
+context_create_buffer(struct wld_context *base,
+                      uint32_t width, uint32_t height,
+                      uint32_t format, uint32_t flags)
+{
+	struct amdgpu_ctx *context = amdgpu_ctx(base);
+	struct amdgpu_buffer *buffer;
+	uint32_t pitch;
+
+	(void)flags;
+	if (!buffer_dimensions_valid(width, height, format))
+		return NULL;
+
+	/* Linear, with the 256-byte pitch alignment KMS wants; the copy
+	 * packet's pitch field (19 bits of elements) needs pitch/4 - 1 to
+	 * fit too. */
+	pitch = (width * 4u + 255u) & ~255u;
+	if (pitch / 4 > 0x80000)
+		return NULL;
+
+	if (!(buffer = calloc(1, sizeof *buffer)))
+		return NULL;
+
+	buffer_initialize(&buffer->base, &wld_buffer_impl,
+	                  width, height, format, pitch);
+	buffer->context = context;
+	if (!alloc_bo(context, (size_t)pitch * height, 4096,
+	              &buffer->bo, &buffer->va_handle, &buffer->va)) {
+		free(buffer);
+		return NULL;
+	}
+	buffer->size = (size_t)pitch * height;
+
+	return &buffer->base;
+}
+
+struct buffer *
+context_import_buffer(struct wld_context *base,
+                      uint32_t type, union wld_object object,
+                      uint32_t width, uint32_t height,
+                      uint32_t format, uint32_t pitch)
+{
+	/* PRIME fd / dma-buf import is phase 3. */
+	(void)base; (void)type; (void)object; (void)width; (void)height;
+	(void)format; (void)pitch;
+	return NULL;
+}
+
+void
+context_destroy(struct wld_context *base)
+{
+	struct amdgpu_ctx *context = amdgpu_ctx(base);
+
+	if (context->ib)
+		amdgpu_bo_cpu_unmap(context->ib_bo);
+	if (context->ib_bo)
+		free_bo(context->ib_bo, context->ib_va_handle,
+		        IB_DWORDS * sizeof(uint32_t), context->ib_va);
+	if (context->cs)
+		amdgpu_cs_ctx_free(context->cs);
+	if (context->dev)
+		amdgpu_device_deinitialize(context->dev);
+	free(context);
+}
+
+/**** SDMA packets ****/
+
+static void
+bo_use(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer)
+{
+	unsigned i;
+
+	for (i = 0; i < context->nbos; ++i)
+		if (context->bos[i] == buffer->bo)
+			return;
+	if (context->nbos == IB_BOS) {
+		/* Full: finish this batch before adding to the next one. */
+		context_flush(context);
+		if (context->broken)
+			return;
+	}
+	context->bos[context->nbos++] = buffer->bo;
+}
+
+/* Make room for n dwords, submitting what is queued if needed. */
+static bool
+ib_reserve(struct amdgpu_ctx *context, uint32_t n)
+{
+	if (context->ib_cdw + n > IB_DWORDS) {
+		if (!context_flush(context))
+			return false;
+	}
+	return context->ib_cdw + n <= IB_DWORDS;
+}
+
+/* SDMA_PKT_CONSTANT_FILL: 5 dwords, count = bytes - 1 (multiple of 4),
+ * split at the 22-bit count limit. */
+static bool
+emit_fill(struct amdgpu_ctx *context, uint64_t dst, uint32_t bytes,
+          uint32_t color)
+{
+	uint32_t *p;
+
+	while (bytes) {
+		uint32_t n = bytes > FILL_MAX ? FILL_MAX : bytes;
+
+		if (!ib_reserve(context, 5))
+			return false;
+		p = context->ib + context->ib_cdw;
+		p[0] = SDMA_CONST_FILL_DW;
+		p[1] = (uint32_t)dst;
+		p[2] = (uint32_t)(dst >> 32);
+		p[3] = color;
+		p[4] = n - 1;
+		context->ib_cdw += 5;
+		dst += n;
+		bytes -= n;
+	}
+	return true;
+}
+
+/*
+ * SDMA_PKT_COPY_LINEAR_SUBWIN: 13 dwords, elementsize 2 (4-byte elements).
+ * src and dst are the addresses of the first copied pixel: the x/y offset
+ * fields stay zero, as PAL and ROCr do, so only width/height need splitting.
+ * The pitch fields are in elements minus one and the slice pitch is the
+ * buffer's full depth pitch minus one (PAL writes it even for one layer).
+ */
+static bool
+emit_rect(struct amdgpu_ctx *context,
+          uint64_t src, uint32_t src_pitch, uint32_t src_height,
+          uint64_t dst, uint32_t dst_pitch, uint32_t dst_height,
+          uint32_t width, uint32_t height)
+{
+	uint32_t sp = src_pitch / 4, dp = dst_pitch / 4;
+	uint32_t bx, by, *p;
+
+	if (!width || !height)
+		return true;
+	if (sp - 1 > 0x7ffff || dp - 1 > 0x7ffff)
+		return false;
+	if ((uint64_t)sp * src_height - 1 > 0x0fffffff ||
+	    (uint64_t)dp * dst_height - 1 > 0x0fffffff)
+		return false;
+
+	for (by = 0; by < height; by += RECT_MAX) {
+		uint32_t h = height - by > RECT_MAX ? RECT_MAX : height - by;
+
+		for (bx = 0; bx < width; bx += RECT_MAX) {
+			uint32_t w = width - bx > RECT_MAX
+			             ? RECT_MAX : width - bx;
+			uint64_t s = src + (uint64_t)by * src_pitch +
+			             (uint64_t)bx * 4;
+			uint64_t d = dst + (uint64_t)by * dst_pitch +
+			             (uint64_t)bx * 4;
+
+			if (!ib_reserve(context, 13))
+				return false;
+			p = context->ib + context->ib_cdw;
+			p[0] = SDMA_COPY_SUBWIN;
+			p[1] = (uint32_t)s;
+			p[2] = (uint32_t)(s >> 32);
+			p[3] = 0; /* src_x | src_y << 16: in the base */
+			p[4] = ((sp - 1) & 0x7ffff) << 13; /* src_z = 0 */
+			p[5] = sp * src_height - 1;
+			p[6] = (uint32_t)d;
+			p[7] = (uint32_t)(d >> 32);
+			p[8] = 0;
+			p[9] = ((dp - 1) & 0x7ffff) << 13; /* dst_z = 0 */
+			p[10] = dp * dst_height - 1;
+			p[11] = (w - 1) | ((h - 1) << 16);
+			p[12] = 0; /* depth 1, endian swaps 0 */
+			context->ib_cdw += 13;
+		}
+	}
+	return true;
+}
+
+/**** Submission ****/
+
+static bool
+context_flush(struct amdgpu_ctx *context)
+{
+	amdgpu_bo_handle handles[IB_BOS + 1];
+	struct amdgpu_cs_ib_info csib = { 0 };
+	struct amdgpu_cs_request request = { 0 };
+	struct amdgpu_cs_fence fence = { 0 };
+	amdgpu_bo_list_handle list = NULL;
+	uint32_t expired = 0;
+	unsigned i;
+	int ret;
+
+	if (context->broken) {
+		context->ib_cdw = 0;
+		context->nbos = 0;
+		return false;
+	}
+	if (!context->ib_cdw)
+		return true;
+
+	/* An IB packet must end on an 8 DW boundary (sdma_v4_0_ring_emit_ib). */
+	while (context->ib_cdw & 7)
+		context->ib[context->ib_cdw++] = SDMA_OP_NOP;
+
+	handles[0] = context->ib_bo;
+	for (i = 0; i < context->nbos; ++i)
+		handles[i + 1] = context->bos[i];
+	ret = amdgpu_bo_list_create(context->dev, context->nbos + 1, handles,
+	                            NULL, &list);
+
+	csib.ib_mc_address = context->ib_va;
+	csib.size = context->ib_cdw;
+	request.ip_type = AMDGPU_HW_IP_DMA;
+	request.ip_instance = 0;
+	request.ring = 0;
+	request.resources = list;
+	request.number_of_ibs = 1;
+	request.ibs = &csib;
+
+	if (ret) {
+		report("amdgpu_bo_list_create", ret);
+		goto error;
+	}
+
+	ret = amdgpu_cs_submit(context->cs, 0, &request, 1);
+	if (ret) {
+		report("amdgpu_cs_submit", ret);
+		amdgpu_bo_list_destroy(list);
+		goto error;
+	}
+
+	fence.context = context->cs;
+	fence.ip_type = AMDGPU_HW_IP_DMA;
+	fence.ip_instance = 0;
+	fence.ring = 0;
+	fence.fence = request.seq_no;
+	ret = amdgpu_cs_query_fence_status(&fence, FENCE_TIMEOUT_NS, 0,
+	                                   &expired);
+	amdgpu_bo_list_destroy(list);
+	context->ib_cdw = 0;
+	context->nbos = 0;
+	if (ret) {
+		report("amdgpu_cs_query_fence_status", ret);
+		context->broken = true;
+		return false;
+	}
+	if (!expired) {
+		fprintf(stderr, "wld: amdgpu: SDMA fence timed out; filling "
+		        "and copying on the CPU from now on\n");
+		context->broken = true;
+		return false;
+	}
+	return true;
+
+error:
+	context->ib_cdw = 0;
+	context->nbos = 0;
+	context->broken = true;
+	return false;
+}
+
+/**** CPU fallbacks ****/
+
+static void
+cpu_fill(struct amdgpu_buffer *buffer, uint32_t color,
+         int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+	uint32_t row;
+
+	if (!wld_map(&buffer->base.base))
+		return;
+	for (row = 0; row < height; ++row) {
+		uint32_t *p = (uint32_t *)((uint8_t *)buffer->base.base.map +
+		                           (size_t)(y + row) * buffer->base.base.pitch +
+		                           (size_t)x * 4);
+		uint32_t col;
+
+		for (col = 0; col < width; ++col)
+			p[col] = color;
+	}
+	wld_unmap(&buffer->base.base);
+}
+
+/*
+ * Row-wise copy on the mapped buffers. Rows go bottom-up when the
+ * destination starts below the source, and memmove() covers the horizontal
+ * overlap of a row; the on-engine copy is not a memmove (sdma/ordering.md).
+ */
+static void
+cpu_copy(struct amdgpu_buffer *src, struct amdgpu_buffer *dst,
+         int32_t src_x, int32_t src_y, int32_t dst_x, int32_t dst_y,
+         uint32_t width, uint32_t height)
+{
+	bool same = src == dst;
+	uint32_t pitch_s, pitch_d, row;
+
+	if (!wld_map(&src->base.base))
+		return;
+	if (!same && !wld_map(&dst->base.base)) {
+		wld_unmap(&src->base.base);
+		return;
+	}
+	pitch_s = src->base.base.pitch;
+	pitch_d = dst->base.base.pitch;
+	if (same && dst_y > src_y) {
+		for (row = height; row-- > 0;)
+			memmove((uint8_t *)dst->base.base.map +
+			        (size_t)(dst_y + row) * pitch_d + (size_t)dst_x * 4,
+			        (uint8_t *)src->base.base.map +
+			        (size_t)(src_y + row) * pitch_s + (size_t)src_x * 4,
+			        (size_t)width * 4);
+	} else {
+		for (row = 0; row < height; ++row)
+			memmove((uint8_t *)dst->base.base.map +
+			        (size_t)(dst_y + row) * pitch_d + (size_t)dst_x * 4,
+			        (uint8_t *)src->base.base.map +
+			        (size_t)(src_y + row) * pitch_s + (size_t)src_x * 4,
+			        (size_t)width * 4);
+	}
+	if (!same)
+		wld_unmap(&dst->base.base);
+	wld_unmap(&src->base.base);
+}
+
+/**** Renderer ****/
+
+uint32_t
+renderer_capabilities(struct wld_renderer *renderer, struct buffer *buffer)
+{
+	if (buffer->base.impl == &wld_buffer_impl)
+		return WLD_CAPABILITY_READ | WLD_CAPABILITY_WRITE;
+	return 0;
+}
+
+bool
+renderer_set_target(struct wld_renderer *base, struct buffer *buffer)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+
+	if (buffer && buffer->base.impl != &wld_buffer_impl)
+		return false;
+
+	renderer->target = buffer ? amdgpu_buffer(&buffer->base) : NULL;
+	return true;
+}
+
+void
+renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
+                        int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+	struct amdgpu_ctx *context = renderer->context;
+	struct amdgpu_buffer *dst = renderer->target;
+	uint32_t pitch = dst->base.base.pitch;
+	uint32_t row;
+	bool ok = true;
+
+	if (context->broken) {
+		cpu_fill(dst, color, x, y, width, height);
+		return;
+	}
+	bo_use(context, dst);
+	if (!context->broken) {
+		if (x == 0 && width * 4 == pitch) {
+			/* Whole rows: one contiguous fill. */
+			ok = emit_fill(context,
+			               dst->va + (uint64_t)y * pitch,
+			               pitch * height, color);
+		} else {
+			for (row = 0; row < height && ok; ++row)
+				ok = emit_fill(context,
+				               dst->va +
+				               (uint64_t)(y + row) * pitch +
+				               (size_t)x * 4,
+				               width * 4, color);
+		}
+	} else {
+		ok = false;
+	}
+	if (!ok)
+		cpu_fill(dst, color, x, y, width, height);
+}
+
+void
+renderer_copy_rectangle(struct wld_renderer *base, struct buffer *src_base,
+                        int32_t dst_x, int32_t dst_y,
+                        int32_t src_x, int32_t src_y,
+                        uint32_t width, uint32_t height)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+	struct amdgpu_ctx *context = renderer->context;
+	struct amdgpu_buffer *dst = renderer->target, *src;
+	uint32_t src_pitch, dst_pitch;
+	bool ok;
+
+	if (src_base->base.impl != &wld_buffer_impl)
+		return;
+	src = amdgpu_buffer(&src_base->base);
+
+	if (src == dst) {
+		if (src_x == dst_x && src_y == dst_y)
+			return;
+		/* Overlapping source and destination (a scroll): the engine
+		 * copy is not a memmove. */
+		if (src_x < dst_x + (int32_t)width &&
+		    dst_x < src_x + (int32_t)width &&
+		    src_y < dst_y + (int32_t)height &&
+		    dst_y < src_y + (int32_t)height) {
+			if (!context->broken)
+				context_flush(context);
+			cpu_copy(src, dst, src_x, src_y, dst_x, dst_y,
+			         width, height);
+			return;
+		}
+	}
+
+	if (!context->broken) {
+		bo_use(context, src);
+		bo_use(context, dst);
+	}
+	src_pitch = src->base.base.pitch;
+	dst_pitch = dst->base.base.pitch;
+	ok = !context->broken &&
+	     emit_rect(context,
+	               src->va + (uint64_t)src_y * src_pitch +
+	               (uint64_t)src_x * 4,
+	               src_pitch, src->base.base.height,
+	               dst->va + (uint64_t)dst_y * dst_pitch +
+	               (uint64_t)dst_x * 4,
+	               dst_pitch, dst->base.base.height,
+	               width, height);
+	if (!ok)
+		cpu_copy(src, dst, src_x, src_y, dst_x, dst_y, width, height);
+}
+
+void
+renderer_draw_text(struct wld_renderer *base,
+                   struct font *font, uint32_t color,
+                   int32_t x, int32_t y, const char *text,
+                   uint32_t length, struct wld_extents *extents)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+
+	default_draw_text(base, &renderer->context->base, font, color, x, y,
+	                  text, length, extents);
+}
+
+void
+renderer_flush(struct wld_renderer *base)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+
+	context_flush(renderer->context);
+}
+
+void
+renderer_destroy(struct wld_renderer *base)
+{
+	free(amdgpu_renderer(base));
+}
+
+/**** Buffer ****/
+
+bool
+buffer_map(struct buffer *base)
+{
+	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
+	int ret;
+
+	/* Complete queued GPU work before the CPU looks at the pixels. */
+	if (!buffer->context->broken)
+		context_flush(buffer->context);
+
+	ret = amdgpu_bo_cpu_map(buffer->bo, &base->base.map);
+	if (ret) {
+		base->base.map = NULL;
+		report("amdgpu_bo_cpu_map", ret);
+		return false;
+	}
+	return true;
+}
+
+bool
+buffer_unmap(struct buffer *base)
+{
+	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
+
+	amdgpu_bo_cpu_unmap(buffer->bo);
+	base->base.map = NULL;
+	return true;
+}
+
+void
+buffer_destroy(struct buffer *base)
+{
+	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
+
+	if (base->base.map)
+		amdgpu_bo_cpu_unmap(buffer->bo);
+	free_bo(buffer->bo, buffer->va_handle, buffer->size, buffer->va);
+	free(buffer);
+}

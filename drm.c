@@ -50,6 +50,9 @@ static const struct drm_driver *drivers[] = {
 #if WITH_DRM_GBM
 	&gbm_drm_driver,
 #endif
+#if WITH_DRM_AMDGPU
+	&amdgpu_drm_driver,
+#endif
 #if WITH_DRM_INTEL
 	&intel_drm_driver,
 #endif
@@ -62,7 +65,7 @@ static const struct drm_driver *drivers[] = {
 /*
  * WLD_DRM_DRIVER=<name> restricts the search to that one driver, and
  * WLD_DRM_NO_<NAME> removes one from it. Both take the names in the table
- * above: gbm, intel, nouveau, dumb.
+ * above: gbm, amdgpu, intel, nouveau, dumb.
  *
  * Which backend claimed the device is the first thing worth varying when a
  * display is corrupt or slow, and rebuilding the library is a poor way to

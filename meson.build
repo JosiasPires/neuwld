@@ -71,7 +71,9 @@ if drm.found()
   requires_private += drm
 
   drivers = get_option('drivers')
+  amdgpu_dep = disabler()
   foreach driver, src : {
+    'amdgpu': ['amdgpu.c'],
     'nouveau': ['nouveau.c'],
     'intel': ['intel.c', 'intel/batch.c'],
   }
@@ -83,6 +85,9 @@ if drm.found()
       libwld_src += src
       c_args += '-DWITH_DRM_@0@=1'.format(driver.to_upper())
       requires_private += dep
+      if driver == 'amdgpu'
+        amdgpu_dep = dep
+      endif
     endif
   endforeach
 
@@ -158,6 +163,18 @@ if drm.found()
     override_options: ['b_ndebug=false'],
   )
   test('drm_dispatch', drm_dispatch_test, timeout: 10)
+
+  # Needs an AMD GPU with SDMA 4.x; exits 77 (skip) anywhere else.
+  if amdgpu_dep.found()
+    amdgpu_backend_test = executable('amdgpu_backend_test', 'test/amdgpu_backend_test.c',
+      dependencies: requires + requires_private,
+      c_args: ['-D_POSIX_C_SOURCE=200809L'],
+      link_with: libwld_lib,
+      implicit_include_directories: false,
+      override_options: ['b_ndebug=false'],
+    )
+    test('amdgpu_backend', amdgpu_backend_test, timeout: 60)
+  endif
 endif
 
 doxygen = find_program('doxygen', required: get_option('doxygen'))

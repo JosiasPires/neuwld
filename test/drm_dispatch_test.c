@@ -1,5 +1,6 @@
 /* Exercise dispatch without opening a device or creating a GPU context. */
 #define WITH_DRM_GBM 1
+#define WITH_DRM_AMDGPU 1
 #define WITH_DRM_INTEL 1
 #define WITH_DRM_NOUVEAU 1
 #include "../drm.c"
@@ -9,7 +10,7 @@ static drmDevice device;
 static drmPciDeviceInfo pci;
 static struct wld_context accelerated, software;
 static bool query_fails, gbm_fails;
-static unsigned gbm_calls, intel_calls, nouveau_calls, dumb_calls;
+static unsigned gbm_calls, amdgpu_calls, intel_calls, nouveau_calls, dumb_calls;
 const struct wld_context_impl *dumb_context_impl;
 
 int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *out)
@@ -20,15 +21,20 @@ int drmGetDevice2(int fd, uint32_t flags, drmDevicePtr *out)
 }
 void drmFreeDevice(drmDevicePtr *out) { *out = NULL; }
 static bool any_device(uint32_t vendor, uint32_t id) { return true; }
+static bool amdgpu_device(uint32_t vendor, uint32_t id) { return vendor == 0x1002; }
 static bool intel_device(uint32_t vendor, uint32_t id) { return vendor == 0x8086; }
 static bool nouveau_device(uint32_t vendor, uint32_t id) { return vendor == 0x10de; }
 static struct wld_context *gbm_create(int fd)
 { ++gbm_calls; return gbm_fails ? NULL : &accelerated; }
+static struct wld_context *amdgpu_create(int fd) { ++amdgpu_calls; return &accelerated; }
 static struct wld_context *intel_create(int fd) { ++intel_calls; return &accelerated; }
 static struct wld_context *nouveau_create(int fd) { ++nouveau_calls; return &accelerated; }
 static struct wld_context *dumb_create(int fd) { ++dumb_calls; return &software; }
 const struct drm_driver gbm_drm_driver = {
 	.name="gbm", .device_supported=any_device, .create_context=gbm_create,
+};
+const struct drm_driver amdgpu_drm_driver = {
+	.name="amdgpu", .requires_pci=true, .device_supported=amdgpu_device, .create_context=amdgpu_create,
 };
 const struct drm_driver intel_drm_driver = {
 	.name="intel", .requires_pci=true, .device_supported=intel_device, .create_context=intel_create,
@@ -46,8 +52,9 @@ static void reset(int bus)
 	pci = (drmPciDeviceInfo){ .vendor_id=0x8086, .device_id=123 };
 	if (bus == DRM_BUS_PCI) device.deviceinfo.pci = &pci;
 	query_fails = gbm_fails = false;
-	gbm_calls = intel_calls = nouveau_calls = dumb_calls = 0;
+	gbm_calls = amdgpu_calls = intel_calls = nouveau_calls = dumb_calls = 0;
 	unsetenv("WLD_DRM_DRIVER"); unsetenv("WLD_DRM_NO_GBM"); unsetenv("WLD_DRM_DUMB");
+	unsetenv("WLD_DRM_NO_AMDGPU");
 }
 
 int main(void)
@@ -62,10 +69,17 @@ int main(void)
 	assert(wld_drm_create_context(42) == &accelerated && gbm_calls == 1);
 	reset(DRM_BUS_PCI); gbm_fails = true;
 	assert(wld_drm_create_context(42) == &accelerated && intel_calls == 1);
-	assert(!nouveau_calls && !dumb_calls);
+	assert(!amdgpu_calls && !nouveau_calls && !dumb_calls);
 	reset(DRM_BUS_PCI); pci.vendor_id = 0x10de; gbm_fails = true;
 	assert(wld_drm_create_context(42) == &accelerated && nouveau_calls == 1);
-	assert(!intel_calls && !dumb_calls);
+	assert(!amdgpu_calls && !intel_calls && !dumb_calls);
+	reset(DRM_BUS_PCI); pci.vendor_id = 0x1002; gbm_fails = true;
+	assert(wld_drm_create_context(42) == &accelerated && amdgpu_calls == 1);
+	assert(!intel_calls && !nouveau_calls && !dumb_calls);
+	reset(DRM_BUS_PCI); pci.vendor_id = 0x1002;
+	setenv("WLD_DRM_DRIVER", "amdgpu", 1);
+	assert(wld_drm_create_context(42) == &accelerated && amdgpu_calls == 1);
+	assert(!gbm_calls && !intel_calls && !nouveau_calls && !dumb_calls);
 	reset(DRM_BUS_PLATFORM); setenv("WLD_DRM_NO_GBM", "1", 1);
 	assert(wld_drm_create_context(42) == &software && !gbm_calls);
 	reset(DRM_BUS_PLATFORM); setenv("WLD_DRM_DRIVER", "intel", 1);
