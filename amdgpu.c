@@ -1335,11 +1335,17 @@ buffer_map(struct buffer *base)
 		}
 	}
 
-	ret = amdgpu_bo_cpu_map(bo, &base->base.map);
-	if (ret) {
-		base->base.map = NULL;
-		report("amdgpu_bo_cpu_map", ret);
-		return false;
+	/* Keep the mapping once made: libdrm mmaps and munmaps on every
+	 * map/unmap, and a fresh mapping faults in every page again when the
+	 * next frame writes it (the shadow and the proxy are written each
+	 * frame).  The mapping is dropped in buffer_destroy(). */
+	if (!base->base.map) {
+		ret = amdgpu_bo_cpu_map(bo, &base->base.map);
+		if (ret) {
+			base->base.map = NULL;
+			report("amdgpu_bo_cpu_map", ret);
+			return false;
+		}
 	}
 	return true;
 }
@@ -1347,11 +1353,8 @@ buffer_map(struct buffer *base)
 bool
 buffer_unmap(struct buffer *base)
 {
-	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
-
-	amdgpu_bo_cpu_unmap(buffer->has_shadow ? buffer->shadow_bo
-	                                       : buffer->bo);
-	base->base.map = NULL;
+	/* The mapping stays until buffer_destroy(); see buffer_map(). */
+	(void)base;
 	return true;
 }
 
