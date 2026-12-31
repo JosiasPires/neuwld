@@ -101,6 +101,23 @@ and with SDMA fills/copies on the same memory without explicit cache
 flushes.  `test/blend-test.c` was rerun after adding the modifiers with the
 same zero-difference result.
 
+**Rejected alternative (measured):** replacing `glc slc` with the default
+cache policy plus `PACKET3_ACQUIRE_MEM` invalidation/writeback after every
+dispatch (and one at the start of each compute batch) was also implemented
+and tested.  The packet and payload are exactly kernel
+`gfx_v9_0_emit_mem_sync()` (`gfx_v9_0.c` lines 5726-5741; `soc15d.h` lines
+392-423): opcode `0x58`, count 5, `CP_COHER_CNTL=0x28c40000`
+(`SH_ICACHE_ACTION_ENA<<29 | SH_KCACHE_ACTION_ENA<<27 | TC_ACTION_ENA<<23 |
+TCL1_ACTION_ENA<<22 | TC_WB_ACTION_ENA<<18`), size `0xffffffff/0xffffff`,
+base 0, poll interval `0x0a`; the GFX9 compute ring uses this helper as
+`.emit_mem_sync`/`.emit_pipeline_sync` (`gfx_v9_0.c` lines 7772/7783).
+All coherence tests passed (`blend_test` 15/15, `compute_blend_test` 14/14
+compute + 12/12 fallback, `amdgpu_backend_test` 14/14, `amdgpu_dmabuf_test`
+12/12), but `blend_bench` was not faster: at 64x64/256x256/800x600/1920x1080
+ARGB the fence median was 72/96/270/1464 us versus 66/82/253/1191 us with
+`glc slc`; the extra cache-flush packets cost more than the L1/L2 caching
+saved.  The change was reverted and the `glc slc` policy kept.
+
 ### Backend integration (Phase 3)
 
 Dispatches are serialized with a CS_PARTIAL_FLUSH event write after each
