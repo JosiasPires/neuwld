@@ -183,6 +183,14 @@ if drm.found()
       override_options: ['b_ndebug=false'],
     )
     test('amdgpu_dmabuf', amdgpu_dmabuf_test, timeout: 60)
+
+    scrollbench = executable('scrollbench', 'test/scrollbench.c',
+      dependencies: requires + requires_private,
+      c_args: ['-D_POSIX_C_SOURCE=200809L'],
+      link_with: libwld_lib,
+      implicit_include_directories: false,
+      override_options: ['b_ndebug=false'],
+    )
   endif
 endif
 
