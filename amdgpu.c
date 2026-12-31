@@ -119,8 +119,11 @@
 /* rect_x and rect_y are 14-bit element counts minus one. */
 #define RECT_MAX 0x4000u
 
-/* Indirect buffer: 64 KiB of packets, submitted as one chunk. */
+/* Indirect buffer: 64 KiB of packets, submitted as one chunk.  Several slots
+ * per engine let a switch reuse a slot whose fence has already signalled,
+ * instead of blocking the CPU on the previous submission on that ring. */
 #define IB_DWORDS (16 * 1024)
+#define IB_SLOTS 4u
 /* Buffers referenced by one submission (the IB itself is added separately). */
 #define IB_BOS 64
 #define FENCE_TIMEOUT_NS 2000000000ull
@@ -216,10 +219,10 @@ struct amdgpu_ctx {
 	int fd;
 	amdgpu_device_handle dev;
 	amdgpu_context_handle cs;
-	/* Indirect buffers: SDMA and (when enabled) compute.  At most one batch
-	 * is open at a time; context->ib points into the open batch's slot. */
-	struct amdgpu_ib sib;
-	struct amdgpu_ib cib;
+	/* Indirect buffer slots: SDMA and (when enabled) compute.  At most one
+	 * batch is open at a time; context->ib points into the open batch's slot. */
+	struct amdgpu_ib sib[IB_SLOTS];
+	struct amdgpu_ib cib[IB_SLOTS];
 	struct amdgpu_ib *batch_ib;
 	enum amdgpu_batch batch_engine;
 	uint32_t *ib;
@@ -446,6 +449,31 @@ ib_slot_fini(struct amdgpu_ib *slot)
 	memset(slot, 0, sizeof(*slot));
 }
 
+static bool
+ib_slots_init(struct amdgpu_ctx *context, struct amdgpu_ib *slots,
+              uint32_t ip_type)
+{
+	unsigned i;
+
+	for (i = 0; i < IB_SLOTS; ++i) {
+		if (!ib_slot_init(context, &slots[i], ip_type)) {
+			while (i--)
+				ib_slot_fini(&slots[i]);
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+ib_slots_fini(struct amdgpu_ib *slots)
+{
+	unsigned i;
+
+	for (i = 0; i < IB_SLOTS; ++i)
+		ib_slot_fini(&slots[i]);
+}
+
 static uint64_t
 parse_min_pixels(const char *name, uint64_t def)
 {
@@ -486,13 +514,13 @@ compute_setup(struct amdgpu_ctx *context)
 		return;
 	if (env && strcmp(env, "0") == 0)
 		return;
-	if (!ib_slot_init(context, &context->cib, AMDGPU_HW_IP_COMPUTE))
+	if (!ib_slots_init(context, context->cib, AMDGPU_HW_IP_COMPUTE))
 		return;
 	if (!alloc_bo(context, SHADER_BO_SIZE, 4096, AMDGPU_GEM_DOMAIN_VRAM,
 	              AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED,
 	              &context->shader_bo, &context->shader_va_handle,
 	              &context->shader_va)) {
-		ib_slot_fini(&context->cib);
+		ib_slots_fini(context->cib);
 		return;
 	}
 	ret = amdgpu_bo_cpu_map(context->shader_bo, &map);
@@ -502,7 +530,7 @@ compute_setup(struct amdgpu_ctx *context)
 		        SHADER_BO_SIZE, context->shader_va);
 		context->shader_bo = NULL;
 		context->shader_va_handle = NULL;
-		ib_slot_fini(&context->cib);
+		ib_slots_fini(context->cib);
 		return;
 	}
 	memset(map, 0, SHADER_BO_SIZE);
@@ -679,7 +707,7 @@ driver_create_context(int drm_fd)
 		goto error;
 	}
 
-	if (!ib_slot_init(context, &context->sib, AMDGPU_HW_IP_DMA))
+	if (!ib_slots_init(context, context->sib, AMDGPU_HW_IP_DMA))
 		goto error;
 
 	compute_setup(context);
@@ -689,8 +717,8 @@ driver_create_context(int drm_fd)
 error:
 	if (context->syncobj)
 		drmSyncobjDestroy(drm_fd, context->syncobj);
-	ib_slot_fini(&context->cib);
-	ib_slot_fini(&context->sib);
+	ib_slots_fini(context->cib);
+	ib_slots_fini(context->sib);
 	if (context->cs)
 		amdgpu_cs_ctx_free(context->cs);
 	if (context->dev)
@@ -960,8 +988,8 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		free_bo(context->shader_bo, context->shader_va_handle,
 		        SHADER_BO_SIZE, context->shader_va);
 	}
-	ib_slot_fini(&context->cib);
-	ib_slot_fini(&context->sib);
+	ib_slots_fini(context->cib);
+	ib_slots_fini(context->sib);
 	if (context->syncobj)
 		drmSyncobjDestroy(context->fd, context->syncobj);
 	if (context->cs)
@@ -1082,6 +1110,54 @@ fence_wait_slot(struct amdgpu_ctx *context, struct amdgpu_ib *slot)
 	return true;
 }
 
+/* Non-blocking check: retire a slot whose previous fence already signalled. */
+static bool
+fence_reap_slot(struct amdgpu_ctx *context, struct amdgpu_ib *slot)
+{
+	struct amdgpu_cs_fence fence = { 0 };
+	uint32_t expired = 0;
+	int ret;
+
+	if (!slot->in_flight)
+		return true;
+	fence.context = context->cs;
+	fence.ip_type = slot->ip_type;
+	fence.ip_instance = 0;
+	fence.ring = 0;
+	fence.fence = slot->seq_no;
+	ret = amdgpu_cs_query_fence_status(&fence, 0, 0, &expired);
+	if (ret == 0 && expired) {
+		slot->in_flight = false;
+		return true;
+	}
+	return false;
+}
+
+/* Pick a free IB slot for `engine`, or wait for the oldest one if all are
+ * still in flight.  Each slot carries its own fence, so a slot whose job has
+ * finished can be rewritten without waiting for a different job on that
+ * ring (the previous single-slot implementation waited for the one slot). */
+static struct amdgpu_ib *
+acquire_ib_slot(struct amdgpu_ctx *context, enum amdgpu_batch engine)
+{
+	struct amdgpu_ib *slots = engine == BATCH_COMPUTE ? context->cib :
+	                                                    context->sib;
+	struct amdgpu_ib *oldest = NULL;
+	unsigned i;
+
+	for (i = 0; i < IB_SLOTS; ++i) {
+		if (!slots[i].bo)
+			continue;
+		if (fence_reap_slot(context, &slots[i]))
+			return &slots[i];
+		if (!oldest || slots[i].seq_no < oldest->seq_no)
+			oldest = &slots[i];
+	}
+	if (!oldest || !fence_wait_slot(context, oldest))
+		return NULL;
+	return oldest;
+}
+
 /*
  * Start (or keep) the open batch for `engine`.  Switching engines submits
  * the batch that was open, so the two rings execute in program order through
@@ -1103,13 +1179,11 @@ batch_begin(struct amdgpu_ctx *context, enum amdgpu_batch engine)
 		context->batch_ib = NULL;
 		context->ib = NULL;
 	}
-	slot = engine == BATCH_COMPUTE ? &context->cib : &context->sib;
-	if (!slot->bo) {
+	slot = acquire_ib_slot(context, engine);
+	if (!slot) {
 		context->broken = true;
 		return false;
 	}
-	if (!fence_wait_slot(context, slot))
-		return false;
 	context->batch_engine = engine;
 	context->batch_ib = slot;
 	context->ib = slot->map;
@@ -1501,8 +1575,10 @@ context_wait(struct amdgpu_ctx *context)
 	/* The chain of dependencies makes the latest fence cover every
 	 * earlier submission on both rings. */
 	context->last_fence.valid = false;
-	context->sib.in_flight = false;
-	context->cib.in_flight = false;
+	for (unsigned i = 0; i < IB_SLOTS; ++i) {
+		context->sib[i].in_flight = false;
+		context->cib[i].in_flight = false;
+	}
 	return true;
 }
 
