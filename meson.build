@@ -210,6 +210,18 @@ if drm.found()
       override_options: ['b_ndebug=false'],
     )
     test('amdgpu_blend', blend_test, timeout: 120)
+
+    # Phase 3: blend_region through the backend (fills/copies/blends,
+    # shadow, ordering, fallback); exits 77 outside an amdgpu SDMA context.
+    compute_blend_test = executable('compute_blend_test',
+      'test/compute-blend-test.c',
+      link_with: libwld_lib,
+      dependencies: requires + requires_private,
+      c_args: ['-D_POSIX_C_SOURCE=200809L'],
+      implicit_include_directories: false,
+      override_options: ['b_ndebug=false'],
+    )
+    test('amdgpu_compute_blend', compute_blend_test, timeout: 120)
   endif
 endif
 
