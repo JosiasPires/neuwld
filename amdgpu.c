@@ -46,7 +46,10 @@
  * Blend: when the GPU is a GFX9 Renoir/gfx90c (family RV, external rev
  * 0x91, compute ring 9.0) and WLD_AMDGPU_COMPUTE=1 is set, wld_blend_region()
  * queues DISPATCH_DIRECT packets of shaders/blend_region.comp.s on the
- * compute ring instead of mapping both buffers and blending on the CPU.
+ * compute ring instead of mapping both buffers and blending on the CPU,
+ * and wld_blend_scaled() queues shaders/blend_scaled.comp.s (bilinear
+ * scaling with pixman's transform/filter); any unsupported case falls back
+ * to the pixman CPU path.
  * Every global load/store in the shader uses GLC=1|SLC=1 (L1/L2 bypass) so
  * compute is coherent with CPU writes to the cached GTT shadow and with
  * SDMA fills/copies without explicit cache flushes.  The SDMA and compute
@@ -85,6 +88,7 @@
 #include <xf86drm.h>
 
 #include "shaders/blend_region.bin.h"
+#include "shaders/blend_scaled.bin.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -162,8 +166,15 @@
 #define COMPUTE_THREADS_X 64
 #define COMPUTE_USER_SGPR_COUNT 16
 #define COMPUTE_PGM_RSRC1 0x000c0084u
+/* blend_scaled uses v0..v72 -> 76 VGPRs with GFX9 granularity 4:
+ * VGPRS = (76-1)/4 = 18; SGPRS=2 (24 SGPRs), FLOAT_MODE=0xC0. */
+#define COMPUTE_SCALED_PGM_RSRC1 0x000c0092u
 #define COMPUTE_PGM_RSRC2 \
 	((COMPUTE_USER_SGPR_COUNT << 1) | (1u << 7) | (1u << 8))
+/* Second shader sits at this offset in the shared shader BO (256-byte
+ * aligned so COMPUTE_PGM_LO can address it). */
+#define SCALED_SHADER_OFFSET 4096u
+#define SHADER_BO_SIZE 8192u
 #define COMPUTE_BLEND_FLAG_SRC_XRGB 1u
 #define COMPUTE_BLEND_FLAG_DST_XRGB 2u
 /* One blend dispatch plus its CS_PARTIAL_FLUSH is 59 dwords; reserve 64
@@ -220,6 +231,7 @@ struct amdgpu_ctx {
 	amdgpu_bo_handle shader_bo;
 	amdgpu_va_handle shader_va_handle;
 	uint64_t shader_va;
+	uint64_t scaled_shader_va;
 	struct amdgpu_buffer *bos[IB_BOS];
 	unsigned nbos;
 	/* Transfers queued since the last drain NOP (ordering.md): SDMA
@@ -242,6 +254,8 @@ struct amdgpu_ctx {
 		unsigned compute_dispatches;
 		unsigned blend_calls, blend_gpu, blend_cpu;
 		uint64_t blend_pixels;
+		unsigned scaled_calls, scaled_gpu, scaled_cpu;
+		uint64_t scaled_pixels;
 	} stats;
 	unsigned flush_origin;
 	/* Syncobj the kernel attaches the job fence to (SYNCOBJ_OUT chunk);
@@ -291,6 +305,7 @@ struct amdgpu_buffer {
 #define RENDERER_IMPLEMENTS_WAIT_FENCE
 #define RENDERER_IMPLEMENTS_EXPORT_FENCE
 #define RENDERER_IMPLEMENTS_BLEND
+#define RENDERER_IMPLEMENTS_BLEND_SCALED
 #include "interface/renderer.h"
 #define DRM_DRIVER_NAME amdgpu
 #define DRM_DRIVER_REQUIRES_PCI true
@@ -438,7 +453,7 @@ compute_setup(struct amdgpu_ctx *context)
 		return;
 	if (!ib_slot_init(context, &context->cib, AMDGPU_HW_IP_COMPUTE))
 		return;
-	if (!alloc_bo(context, 4096, 4096, AMDGPU_GEM_DOMAIN_VRAM,
+	if (!alloc_bo(context, SHADER_BO_SIZE, 4096, AMDGPU_GEM_DOMAIN_VRAM,
 	              AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED,
 	              &context->shader_bo, &context->shader_va_handle,
 	              &context->shader_va)) {
@@ -448,16 +463,19 @@ compute_setup(struct amdgpu_ctx *context)
 	ret = amdgpu_bo_cpu_map(context->shader_bo, &map);
 	if (ret) {
 		report("amdgpu_bo_cpu_map(shader)", ret);
-		free_bo(context->shader_bo, context->shader_va_handle, 4096,
-		        context->shader_va);
+		free_bo(context->shader_bo, context->shader_va_handle,
+		        SHADER_BO_SIZE, context->shader_va);
 		context->shader_bo = NULL;
 		context->shader_va_handle = NULL;
 		ib_slot_fini(&context->cib);
 		return;
 	}
-	memset(map, 0, 4096);
+	memset(map, 0, SHADER_BO_SIZE);
 	memcpy(map, blend_region_cs_code, sizeof(blend_region_cs_code));
+	memcpy((uint8_t *)map + SCALED_SHADER_OFFSET, blend_scaled_cs_code,
+	       sizeof(blend_scaled_cs_code));
 	amdgpu_bo_cpu_unmap(context->shader_bo);
+	context->scaled_shader_va = context->shader_va + SCALED_SHADER_OFFSET;
 	context->compute_enabled = true;
 }
 
@@ -869,6 +887,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        "flush_full=%u flush_partial=%u copy_mb=%.1f "
 		        "| sdma/compute_submits=%u/%u compute_dispatches=%u "
 		        "blend_calls=%u gpu=%u cpu=%u blend_mpx=%.2f "
+		        "scaled_calls=%u scaled_gpu=%u scaled_cpu=%u scaled_mpx=%.2f "
 		        "| internal/rend/export/map: "
 		        "submits=%u/%u/%u/%u calls=%u/%u/%u/%u "
 		        "wait_ms=%.1f/%.1f/%.1f/%.1f\n",
@@ -885,6 +904,10 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        context->stats.blend_gpu,
 		        context->stats.blend_cpu,
 		        context->stats.blend_pixels / 1e6,
+		        context->stats.scaled_calls,
+		        context->stats.scaled_gpu,
+		        context->stats.scaled_cpu,
+		        context->stats.scaled_pixels / 1e6,
 		        context->stats.submits[0], context->stats.submits[1],
 		        context->stats.submits[2], context->stats.submits[3],
 		        context->stats.calls[0], context->stats.calls[1],
@@ -895,8 +918,8 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        context->stats.wait_ns[3] / 1e6);
 	}
 	if (context->shader_bo) {
-		free_bo(context->shader_bo, context->shader_va_handle, 4096,
-		        context->shader_va);
+		free_bo(context->shader_bo, context->shader_va_handle,
+		        SHADER_BO_SIZE, context->shader_va);
 	}
 	ib_slot_fini(&context->cib);
 	ib_slot_fini(&context->sib);
@@ -1610,6 +1633,76 @@ compute_dispatch_rect(struct amdgpu_ctx *context,
 	return true;
 }
 
+/* Append one scaled-blend DISPATCH_DIRECT (shaders/blend_scaled.comp.s).
+ * The caller has reserved COMPUTE_DISPATCH_DWORDS and registered the
+ * source/destination buffers.  x0/y0/sx/sy are the pixman 16.16 transform
+ * values (see scaled_transform() in wld-private.h); x0/y0 are for the first
+ * pixel of this clip rectangle. */
+static bool
+compute_dispatch_scaled(struct amdgpu_ctx *context,
+                        uint64_t dst_ptr, uint64_t src_ptr,
+                        uint32_t dst_pitch, uint32_t src_pitch,
+                        uint32_t w, uint32_t h,
+                        uint32_t src_w, uint32_t src_h,
+                        uint32_t flags, int32_t x0, int32_t y0,
+                        int32_t sx, int32_t sy)
+{
+	const uint32_t zeros[3] = { 0, 0, 0 };
+	const uint32_t se[2] = { 0xffffffffu, 0xffffffffu };
+	const uint32_t pgm[2] = {
+		(uint32_t)(context->scaled_shader_va >> 8),
+		(uint32_t)(context->scaled_shader_va >> 40),
+	};
+	const uint32_t threads[3] = { COMPUTE_THREADS_X, 1, 1 };
+	uint32_t user[COMPUTE_USER_SGPR_COUNT] = { 0 };
+	uint32_t *p;
+
+	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS > IB_DWORDS)
+		return false;
+	user[0] = (uint32_t)dst_ptr;
+	user[1] = (uint32_t)(dst_ptr >> 32);
+	user[2] = (uint32_t)src_ptr;
+	user[3] = (uint32_t)(src_ptr >> 32);
+	user[4] = dst_pitch;
+	user[5] = src_pitch;
+	user[6] = w;
+	user[7] = src_w;
+	user[8] = src_h;
+	user[9] = flags;
+	user[10] = (uint32_t)x0;
+	user[11] = (uint32_t)y0;
+	user[12] = (uint32_t)sx;
+	user[13] = (uint32_t)sy;
+
+	if (!compute_emit_sh_reg(context, REG_COMPUTE_START_X, zeros, 3) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_TMPRING_SIZE, 0) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_STATIC_THREAD_MGMT_SE0,
+	                         se, 2) ||
+	    !compute_emit_sh_reg(context,
+	                         REG_COMPUTE_STATIC_THREAD_MGMT_SE0 + 3, se, 2) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_PGM_LO, pgm, 2) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_PGM_RSRC1,
+	                          COMPUTE_SCALED_PGM_RSRC1) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_PGM_RSRC2,
+	                          COMPUTE_PGM_RSRC2) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_NUM_THREAD_X, threads, 3) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_RESOURCE_LIMITS, 0) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_USER_DATA_0, user,
+	                         COMPUTE_USER_SGPR_COUNT))
+		return false;
+	p = context->ib + context->ib_cdw;
+	p[0] = PKT3_COMPUTE(PKT3_DISPATCH_DIRECT, 3);
+	p[1] = (w + COMPUTE_THREADS_X - 1) / COMPUTE_THREADS_X;
+	p[2] = h;
+	p[3] = 1;
+	p[4] = 1; /* COMPUTE_DISPATCH_INITIATOR.COMPUTE_SHADER_EN */
+	p[5] = PKT3_COMPUTE(PKT3_EVENT_WRITE, 0);
+	p[6] = CS_PARTIAL_FLUSH_PACKET;
+	context->ib_cdw += 7;
+	context->stats.compute_dispatches++;
+	return true;
+}
+
 static bool
 blend_format_supported(uint32_t format)
 {
@@ -1753,6 +1846,154 @@ cpu:
 	if (context->broken && context->submitted)
 		context_wait(context);
 	wld_blend_region_cpu(base, &src_base->base, dst_x, dst_y, region);
+}
+
+
+/* wld_blend_scaled() on the compute ring: bilinear scaling with pixman's
+ * transform and filter (shaders/blend_scaled.comp.s), over the target.
+ * Any unsupported case (format, engine disabled/broken, src==dst, transform
+ * out of fixed-point range, too many clip rectangles) takes the pixman CPU
+ * fallback wld_blend_scaled_cpu(). */
+static void
+renderer_blend_scaled(struct wld_renderer *base, struct buffer *src_base,
+                      const struct wld_rect *dst_rect,
+                      const struct wld_frect *src_rect)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+	struct amdgpu_ctx *context = renderer->context;
+	struct amdgpu_buffer *dst = renderer->target, *src;
+	pixman_transform_t transform;
+	pixman_region32_t clip;
+	pixman_box32_t *rects;
+	int nrects, i;
+	uint64_t dst_va, src_va, pixels = 0;
+	int64_t m00, m02, m11, m12;
+	uint32_t dst_pitch, src_pitch, flags, need;
+	bool src_xrgb, dst_xrgb, overflow = false;
+
+	if (!dst || !dst_rect || !src_rect ||
+	    !dst_rect->width || !dst_rect->height)
+		return;
+	context->stats.scaled_calls++;
+	if (src_base->base.impl != &wld_buffer_impl)
+		goto cpu;
+	src = amdgpu_buffer(&src_base->base);
+	if (!context->compute_enabled || context->broken || src == dst)
+		goto cpu;
+	if (!blend_format_supported(dst->base.base.format) ||
+	    !blend_format_supported(src->base.base.format))
+		goto cpu;
+	if (!scaled_transform(&transform, dst_rect, src_rect))
+		goto cpu;
+	m00 = transform.matrix[0][0];
+	m02 = transform.matrix[0][2];
+	m11 = transform.matrix[1][1];
+	m12 = transform.matrix[1][2];
+
+	pixman_region32_init_rect(&clip, dst_rect->x, dst_rect->y,
+	                          dst_rect->width, dst_rect->height);
+	pixman_region32_intersect_rect(&clip, &clip, 0, 0,
+	                               dst->base.base.width,
+	                               dst->base.base.height);
+	if (base->clip_enabled) {
+		pixman_region32_t confinement;
+
+		pixman_region32_init_with_extents(&confinement, &base->clip);
+		pixman_region32_intersect(&clip, &clip, &confinement);
+		pixman_region32_fini(&confinement);
+	}
+	if (!pixman_region32_not_empty(&clip)) {
+		pixman_region32_fini(&clip);
+		return;
+	}
+	rects = pixman_region32_rectangles(&clip, &nrects);
+	if (nrects <= 0) {
+		pixman_region32_fini(&clip);
+		return;
+	}
+	/* Check the 16.16 source coordinates fit the shader's 32-bit math. */
+	for (i = 0; i < nrects && !overflow; ++i) {
+		int64_t lx = (int64_t)rects[i].x1 - dst_rect->x;
+		int64_t ly = (int64_t)rects[i].y1 - dst_rect->y;
+		int64_t w = (int64_t)rects[i].x2 - rects[i].x1;
+		int64_t h = (int64_t)rects[i].y2 - rects[i].y1;
+		int64_t x0 = m00 * lx + m02 + ((m00 * 0x8000 + 0x8000) >> 16);
+		int64_t y0 = m11 * ly + m12 + ((m11 * 0x8000 + 0x8000) >> 16);
+		int64_t xlast = x0 + (w - 1) * m00;
+		int64_t ylast = y0 + (h - 1) * m11;
+
+		if (x0 < INT32_MIN || x0 > INT32_MAX ||
+		    xlast < INT32_MIN || xlast > INT32_MAX ||
+		    y0 < INT32_MIN || y0 > INT32_MAX ||
+		    ylast < INT32_MIN || ylast > INT32_MAX)
+			overflow = true;
+		pixels += (uint64_t)w * (uint64_t)h;
+	}
+	if (overflow || pixels < compute_min_pixels ||
+	    (uint64_t)nrects * COMPUTE_DISPATCH_DWORDS > IB_DWORDS) {
+		pixman_region32_fini(&clip);
+		goto cpu;
+	}
+	need = (uint32_t)nrects * COMPUTE_DISPATCH_DWORDS;
+	if (!batch_begin(context, BATCH_COMPUTE)) {
+		pixman_region32_fini(&clip);
+		goto cpu;
+	}
+	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+		if (!context_flush(context) ||
+		    !batch_begin(context, BATCH_COMPUTE)) {
+			pixman_region32_fini(&clip);
+			goto cpu;
+		}
+	}
+	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+		pixman_region32_fini(&clip);
+		goto cpu;
+	}
+	bo_use(context, dst);
+	bo_use(context, src);
+	dst_pitch = dst->base.base.pitch;
+	src_pitch = src->base.base.pitch;
+	dst_va = buffer_va(dst);
+	src_va = buffer_va(src);
+	src_xrgb = src->base.base.format == WLD_FORMAT_XRGB8888;
+	dst_xrgb = dst->base.base.format == WLD_FORMAT_XRGB8888;
+	flags = (src_xrgb ? COMPUTE_BLEND_FLAG_SRC_XRGB : 0) |
+	        (dst_xrgb ? COMPUTE_BLEND_FLAG_DST_XRGB : 0);
+	for (i = 0; i < nrects; ++i) {
+		int64_t lx = (int64_t)rects[i].x1 - dst_rect->x;
+		int64_t ly = (int64_t)rects[i].y1 - dst_rect->y;
+		int64_t x0 = m00 * lx + m02 + ((m00 * 0x8000 + 0x8000) >> 16);
+		int64_t y0 = m11 * ly + m12 + ((m11 * 0x8000 + 0x8000) >> 16);
+		uint32_t w = (uint32_t)(rects[i].x2 - rects[i].x1);
+		uint32_t h = (uint32_t)(rects[i].y2 - rects[i].y1);
+		uint64_t dptr = dst_va + (uint64_t)rects[i].y1 * dst_pitch +
+		                (uint64_t)rects[i].x1 * 4;
+
+		if (!compute_dispatch_scaled(context, dptr, src_va,
+		                             dst_pitch, src_pitch, w, h,
+		                             src->base.base.width,
+		                             src->base.base.height, flags,
+		                             (int32_t)x0, (int32_t)y0,
+		                             (int32_t)m00, (int32_t)m11)) {
+			fprintf(stderr, "wld: amdgpu: scaled dispatch "
+			        "overflow\n");
+			context->broken = true;
+			pixman_region32_fini(&clip);
+			return;
+		}
+		shadow_damage_rect(dst, rects[i].x1, rects[i].y1, w, h);
+		context->stats.scaled_pixels += (uint64_t)w * h;
+	}
+	context->stats.scaled_gpu++;
+	pixman_region32_fini(&clip);
+	return;
+
+cpu:
+	context->stats.scaled_cpu++;
+	if (context->broken && context->submitted)
+		context_wait(context);
+	wld_blend_scaled_cpu(base, &src_base->base, dst_rect, src_rect);
 }
 
 /**** Renderer ****/

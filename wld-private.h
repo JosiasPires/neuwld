@@ -343,6 +343,16 @@ void wld_blend_region_cpu(struct wld_renderer *renderer,
                           int32_t dst_x, int32_t dst_y,
                           pixman_region32_t *region);
 
+/*
+ * CPU pixman fallback for wld_blend_scaled(), used by accelerated backends
+ * when the GPU path cannot take a call (unsupported format, disabled or
+ * broken engine, transform outside the supported fixed-point range).
+ */
+void wld_blend_scaled_cpu(struct wld_renderer *renderer,
+                          struct wld_buffer *buffer,
+                          const struct wld_rect *dst,
+                          const struct wld_frect *src);
+
 /**
  * This default copy_region method is implemented in terms of copy_rectangle.
  */

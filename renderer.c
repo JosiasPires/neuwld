@@ -325,22 +325,29 @@ void
 wld_blend_scaled(struct wld_renderer *renderer, struct wld_buffer *buffer,
                  const struct wld_rect *dst, const struct wld_frect *src)
 {
-	pixman_image_t *source = NULL, *target = NULL;
-	pixman_transform_t transform;
-	pixman_region32_t damage;
-
 	if (!renderer->target || !buffer || !dst || !src || dst->width == 0 || dst->height == 0)
 		return;
 	if (!isfinite(src->x) || !isfinite(src->y) || !isfinite(src->width) ||
 	    !isfinite(src->height) || src->width <= 0.0 || src->height <= 0.0)
 		return;
 
-	/* An accelerated backend scales on the GPU and skips the readback below. */
+	/* An accelerated backend scales on the GPU and falls back to the CPU
+	 * helper itself when it cannot take a call. */
 	if (renderer->impl->blend_scaled) {
 		renderer->impl->blend_scaled(renderer, (struct buffer *)buffer, dst,
 		                             src);
 		return;
 	}
+	wld_blend_scaled_cpu(renderer, buffer, dst, src);
+}
+
+void
+wld_blend_scaled_cpu(struct wld_renderer *renderer, struct wld_buffer *buffer,
+                     const struct wld_rect *dst, const struct wld_frect *src)
+{
+	pixman_image_t *source = NULL, *target = NULL;
+	pixman_transform_t transform;
+	pixman_region32_t damage;
 
 	/* Complete accelerator writes before accessing the buffers on the CPU. */
 	renderer->impl->flush(renderer);

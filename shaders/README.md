@@ -44,7 +44,7 @@ and `amd_dispatch_helpers.c` (MIT), cross-checked against Linux
 | `COMPUTE_TMPRING_SIZE` | `0x0e18` -> `0x218`; 0 (no scratch) | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_init()` |
 | `COMPUTE_STATIC_THREAD_MGMT_SE0..3` | `0x0e16..0x0e19` -> `0x216..0x219`; `0xffffffff` | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_write_cumask()` (GFX9 branch) |
 | `COMPUTE_PGM_LO/HI` | `0x0e0c..0x0e0d` -> `0x20c`; program entry in 256-byte units (`va >> 8`, low then high) | kernel `gfx_v9_0.c` `gpu_addr = ib->gpu_addr >> 8`; IGT `amdgpu_dispatch_write2hw()` |
-| `COMPUTE_PGM_RSRC1` | `0x0e12` -> `0x212`; `0x000C0081`: VGPRS=1 (8 VGPRs, granularity 4), SGPRS=2 (24 SGPRs, `(n-1)/8`), FLOAT_MODE=0xC0 | `gc_9_0_sh_mask.h` field shifts; radv `radv_shader.c` `S_00B228_SGPRS((num_sgprs - 1) / 8)`; IGT `0x000C0041` (same with SGPRS=1) |
+| `COMPUTE_PGM_RSRC1` | `0x0e12` -> `0x212`; blend_region `0x000C0084`: VGPRS=4 (20 VGPRs, granularity 4), SGPRS=2 (24 SGPRs, `(n-1)/8`), FLOAT_MODE=0xC0; blend_scaled `0x000C0092`: VGPRS=18 (76 VGPRs for v0..v72), same SGPRS/FLOAT_MODE | `gc_9_0_sh_mask.h` field shifts; radv `radv_shader.c` `S_00B228_SGPRS((num_sgprs - 1) / 8)` and `radv_shader.h` `radv_shader_encode_vgprs` `(num_vgprs-1)/4`; IGT `0x000C0041` (same with SGPRS=1) |
 | `COMPUTE_PGM_RSRC2` | `0x0e13` -> `0x213`; `0xA0`: USER_SGPR=16 (bits 5:1), TGID_X_EN=1 (bit 7) | `gc_9_0_sh_mask.h`; LLVM AMDGPUUsage "Kernel Descriptor" `USER_SGPR_COUNT` / `ENABLE_SGPR_WORKGROUP_ID_X` |
 | `COMPUTE_NUM_THREAD_X/Y/Z` | `0x0e07..0x0e09` -> `0x207..0x209`; 64, 1, 1 | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_write2hw()` |
 | `COMPUTE_RESOURCE_LIMITS` | `0x0e15` -> `0x215`; 0 | `gc_9_0_offset.h`; IGT `amd_dispatch.c` |
@@ -87,6 +87,52 @@ and guard with pixman for ARGB/XRGB combinations, offsets, padded odd
 pitches, odd sizes (1x1, 63x17, 65x3, 127x2), rectangular and two-rectangle
 clip regions, a draw rect partially off-screen, alpha 0/0x80/0xff and
 all-bytes-random inputs.
+
+## blend_scaled.comp.s (Phase 4)
+
+Bilinear scaling with the exact transform/filter/coordinates of
+`wld_blend_scaled()`'s pixman path (`scaled_transform()` in
+`wld-private.h` and `pixman.c:renderer_blend_scaled`):
+
+* Transform: `scale_x = src.width/dst.width`, `scale_y =
+  src.height/dst.height`, `offset_x = src.x + scale_x/2 - 0.5`,
+  `offset_y = src.y + scale_y/2 - 0.5`; fixed 16.16 via
+  `pixman_double_to_fixed` (truncation, `pixman.h:132`).  For a clip
+  rectangle, the shader starts at the local destination offset
+  `lx = clip.x - dst.x`, `ly = clip.y - dst.y` and computes
+  `x0 = sx*lx + tx + ((sx*0x8000 + 0x8000) >> 16)` (the affine
+  `pixman_transform_point_31_16_3d` rounding, `pixman-matrix.c:338-385`),
+  then `x_fixed = x0 + i*sx`, `y_fixed = y0 + j*sy`.
+* Filter: `x1 = x_fixed - 0x8000`, `distx = (x1 >> 9) & 0x7f`,
+  `sx1 = x1 >> 16`, `sx2 = sx1 + 1`; same for y (pixman
+  `bits_image_fetch_pixel_bilinear_32`, `pixman-bits-image.c:97-143`, and
+  `pixman_fixed_to_bilinear_weight` with `BILINEAR_INTERPOLATION_BITS=7`,
+  `pixman-inlines.h:85-89`).  Bilinear weights use the 64-bit
+  `bilinear_interpolation` formula (`pixman-inlines.h:129-172`):
+  `dx=2*distx`, `dy=2*disty`, `w00=(256-dx)(256-dy)`,
+  `w10=dx(256-dy)`, `w01=(256-dx)dy`, `w11=dx*dy`; each channel is
+  `(tl*w00 + tr*w10 + bl*w01 + br*w11) >> 16`, done in 32-bit integer
+  arithmetic (sums stay below 2^24).  Out-of-bounds samples are zero;
+  in-bounds XRGB source samples get alpha `0xff` (pixman
+  `bits_image_fetch_bilinear_no_repeat_8888` `top_mask`/`bottom_mask`,
+  `pixman-fast-path.c:2487-2700`).  The resulting premultiplied pixel is
+  composited with the same pixman `MUL_UN8` OVER formula as
+  `blend_region.comp.s`.
+* ABI: `s0:1` dst pointer, `s2:3` src pointer, `s4` dst pitch, `s5` src
+  pitch, `s6` clip width, `s7` src width, `s8` src height, `s9` flags
+  (bit0 src XRGB), `s10` x0, `s11` y0, `s12` sx, `s13` sy, `s14/s15`
+  unused, `s16/s17` work-group X/Y.  One thread per destination pixel,
+  64-thread workgroups, 2D grid; `COMPUTE_PGM_RSRC1 = 0x000c0092`
+  (VGPRS=18 => 76 VGPRs for v0..v72, SGPRS=2, FLOAT_MODE=0xC0).
+* Cache policy: `glc slc` on every global load/store, same as
+  `blend_region.comp.s`.
+* Test: `test/scaled-test.c` compares the target buffer with a direct
+  pixman reference using the same transform/filter/clip; ARGB
+  destinations compare all 32 bits, XRGB destinations compare RGB with
+  mask `0x00ffffff`.  Cases cover up/down scaling, fractional source
+  rectangles, target/renderer clipping, source edges, odd sizes, 1x1,
+  all ARGB/XRGB source/destination combinations, and the
+  `WLD_AMDGPU_COMPUTE=0` fallback.
 
 
 ### Cache policy (Phase 3)
