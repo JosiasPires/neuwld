@@ -239,10 +239,9 @@ wld_copy_region(struct wld_renderer *renderer,
 	                            dst_x, dst_y, region);
 }
 
-EXPORT
 void
-wld_blend_region(struct wld_renderer *renderer, struct wld_buffer *buffer,
-                 int32_t dst_x, int32_t dst_y, pixman_region32_t *region)
+wld_blend_region_cpu(struct wld_renderer *renderer, struct wld_buffer *buffer,
+                     int32_t dst_x, int32_t dst_y, pixman_region32_t *region)
 {
 	pixman_image_t *src = NULL, *dst = NULL;
 	pixman_region32_t clip;
@@ -250,13 +249,6 @@ wld_blend_region(struct wld_renderer *renderer, struct wld_buffer *buffer,
 
 	if (!renderer->target || !buffer || !region || !pixman_region32_not_empty(region))
 		return;
-
-	/* An accelerated backend blends on the GPU and skips the readback below. */
-	if (renderer->impl->blend_region) {
-		renderer->impl->blend_region(renderer, (struct buffer *)buffer,
-		                             dst_x, dst_y, region);
-		return;
-	}
 
 	/* Complete accelerator writes before accessing the buffers on the CPU. */
 	renderer->impl->flush(renderer);
@@ -309,6 +301,23 @@ destroy:
 	wld_unmap(renderer->target);
 unmap_src:
 	wld_unmap(buffer);
+}
+
+EXPORT
+void
+wld_blend_region(struct wld_renderer *renderer, struct wld_buffer *buffer,
+                 int32_t dst_x, int32_t dst_y, pixman_region32_t *region)
+{
+	if (!renderer->target || !buffer || !region || !pixman_region32_not_empty(region))
+		return;
+	/* An accelerated backend blends on the GPU and falls back to the CPU
+	 * helper itself when it cannot take a call. */
+	if (renderer->impl->blend_region) {
+		renderer->impl->blend_region(renderer, (struct buffer *)buffer,
+		                             dst_x, dst_y, region);
+		return;
+	}
+	wld_blend_region_cpu(renderer, buffer, dst_x, dst_y, region);
 }
 
 EXPORT

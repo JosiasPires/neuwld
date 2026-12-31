@@ -43,6 +43,22 @@
  * touched region, and buffer_flush() copies only that damage from the shadow
  * to the scanout BO with SDMA (CPU memcpy when the engine is broken).
  *
+ * Blend: when the GPU is a GFX9 Renoir/gfx90c (family RV, external rev
+ * 0x91, compute ring 9.0) and WLD_AMDGPU_COMPUTE=1 is set, wld_blend_region()
+ * queues DISPATCH_DIRECT packets of shaders/blend_region.comp.s on the
+ * compute ring instead of mapping both buffers and blending on the CPU.
+ * Every global load/store in the shader uses GLC=1|SLC=1 (L1/L2 bypass) so
+ * compute is coherent with CPU writes to the cached GTT shadow and with
+ * SDMA fills/copies without explicit cache flushes.  The SDMA and compute
+ * rings are kept in program order: consecutive operations of one engine go
+ * into that engine's IB (one submission per batch), switching engines
+ * submits the open batch, and every submission depends on the previous one
+ * through AMDGPU_CHUNK_ID_DEPENDENCIES; the compute and SDMA BOs (plus the
+ * shader BO and any shadow BOs) go in the BO list.  Any unsupported format,
+ * disabled or broken engine, timeout or small area falls back to the pixman
+ * CPU path (wld_blend_region_cpu).  The shader stays off by default until
+ * the Phase 5 measurements decide; WLD_AMDGPU_COMPUTE=0 keeps it off.
+ *
  * Buffers are linear GTT buffers.  Export answers HANDLE, PRIME_FD,
  * MODIFIER and LAYOUT (one plane); import takes a PRIME fd or a
  * wld_dmabuf_attributes with DRM_FORMAT_MOD_LINEAR, which is the only
@@ -67,6 +83,8 @@
 #include <amdgpu_drm.h>
 #include <drm_fourcc.h>
 #include <xf86drm.h>
+
+#include "shaders/blend_region.bin.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -102,18 +120,96 @@
 #define IB_BOS 64
 #define FENCE_TIMEOUT_NS 2000000000ull
 
+/*
+ * GFX9 compute blend (Phase 3): PM4 register offsets and packet values come
+ * from the kernel GFX9 headers and the IGT dispatch test, the same origin
+ * documented in test/compute-test.c and shaders/README.md:
+ *   mmCOMPUTE_* (gc_9_0_offset.h) minus the SH block base 0xc00
+ *   COMPUTE_PGM_RSRC1/2 fields (gc_9_0_sh_mask.h)
+ *   DISPATCH_DIRECT header 0xc0031502 and COMPUTE_SHADER_EN initiator 1
+ *   (gfx_v9_0.c, amdgpu_ring_emit_dispatch_direct / dispatch initiator)
+ * Shader ABI: s0:1 dst, s2:3 src, s4 dst_pitch, s5 src_pitch, s6 width,
+ * s7 flags (bit0 src XRGB, bit1 dst XRGB), s16/s17 work-group X/Y;
+ * PGM_RSRC1 0x000c0084 (20 VGPRs, 24 SGPRs, FLOAT_MODE 0xC0), PGM_RSRC2
+ * 0x1a0 (USER_SGPR=16, TGID_X_EN, TGID_Y_EN).
+ */
+#define PKT3(op, count) \
+	((3u << 30) | ((uint32_t)(count) << 16) | ((uint32_t)(op) << 8))
+#define PKT3_COMPUTE(op, count) (PKT3(op, count) | (1u << 1))
+#define PKT3_SET_SH_REG 0x76
+#define PKT3_DISPATCH_DIRECT 0x15
+#define GFX_COMPUTE_NOP 0xffff1000u
+
+#define REG_COMPUTE_START_X 0x204
+#define REG_COMPUTE_NUM_THREAD_X 0x207
+#define REG_COMPUTE_PGM_LO 0x20c
+#define REG_COMPUTE_PGM_RSRC1 0x212
+#define REG_COMPUTE_PGM_RSRC2 0x213
+#define REG_COMPUTE_RESOURCE_LIMITS 0x215
+#define REG_COMPUTE_STATIC_THREAD_MGMT_SE0 0x216
+#define REG_COMPUTE_TMPRING_SIZE 0x218
+#define REG_COMPUTE_USER_DATA_0 0x240
+
+#define COMPUTE_THREADS_X 64
+#define COMPUTE_USER_SGPR_COUNT 16
+#define COMPUTE_PGM_RSRC1 0x000c0084u
+#define COMPUTE_PGM_RSRC2 \
+	((COMPUTE_USER_SGPR_COUNT << 1) | (1u << 7) | (1u << 8))
+#define COMPUTE_BLEND_FLAG_SRC_XRGB 1u
+#define COMPUTE_BLEND_FLAG_DST_XRGB 2u
+/* One blend dispatch is 57 dwords; reserve 64 (padded on submission). */
+#define COMPUTE_DISPATCH_DWORDS 64
+/* Small areas may stay on the CPU; the threshold is defined by Phase 5
+ * measurements (0 = every area goes to the GPU when enabled). */
+#define COMPUTE_MIN_PIXELS 0u
+static const uint32_t compute_min_pixels = COMPUTE_MIN_PIXELS;
+
 struct amdgpu_buffer;
+
+struct amdgpu_ib {
+	amdgpu_bo_handle bo;
+	amdgpu_va_handle va_handle;
+	uint64_t va;
+	uint32_t *map;
+	/* Set when submitted and not yet waited for; the IB memory cannot be
+	 * reused before that fence signals (the kernel reads user IBs in place). */
+	bool in_flight;
+	uint32_t ip_type;
+	uint64_t seq_no;
+};
+
+enum amdgpu_batch {
+	BATCH_NONE = 0,
+	BATCH_SDMA,
+	BATCH_COMPUTE,
+};
 
 struct amdgpu_ctx {
 	struct wld_context base;
 	int fd;
 	amdgpu_device_handle dev;
 	amdgpu_context_handle cs;
-	amdgpu_bo_handle ib_bo;
-	amdgpu_va_handle ib_va_handle;
-	uint64_t ib_va;
+	/* Indirect buffers: SDMA and (when enabled) compute.  At most one batch
+	 * is open at a time; context->ib points into the open batch's slot. */
+	struct amdgpu_ib sib;
+	struct amdgpu_ib cib;
+	struct amdgpu_ib *batch_ib;
+	enum amdgpu_batch batch_engine;
 	uint32_t *ib;
 	uint32_t ib_cdw;
+	/* Last submitted fence across both rings; every new submission depends
+	 * on it (AMDGPU_CHUNK_ID_DEPENDENCIES), preserving program order. */
+	struct {
+		bool valid;
+		uint32_t ip_type;
+		uint64_t seq_no;
+	} last_fence;
+	/* GFX9 compute blend. */
+	bool compute_supported;
+	bool compute_enabled;
+	amdgpu_bo_handle shader_bo;
+	amdgpu_va_handle shader_va_handle;
+	uint64_t shader_va;
 	struct amdgpu_buffer *bos[IB_BOS];
 	unsigned nbos;
 	/* Transfers queued since the last drain NOP (ordering.md): SDMA
@@ -132,6 +228,10 @@ struct amdgpu_ctx {
 		unsigned drains, fills, copies;
 		unsigned full_flushes, partial_flushes;
 		uint64_t copy_bytes;
+		unsigned sdma_submits, compute_submits;
+		unsigned compute_dispatches;
+		unsigned blend_calls, blend_gpu, blend_cpu;
+		uint64_t blend_pixels;
 	} stats;
 	unsigned flush_origin;
 	/* Syncobj the kernel attaches the job fence to (SYNCOBJ_OUT chunk);
@@ -180,6 +280,7 @@ struct amdgpu_buffer {
 #include "interface/context.h"
 #define RENDERER_IMPLEMENTS_WAIT_FENCE
 #define RENDERER_IMPLEMENTS_EXPORT_FENCE
+#define RENDERER_IMPLEMENTS_BLEND
 #include "interface/renderer.h"
 #define DRM_DRIVER_NAME amdgpu
 #define DRM_DRIVER_REQUIRES_PCI true
@@ -189,6 +290,7 @@ IMPL(amdgpu_renderer, wld_renderer)
 IMPL(amdgpu_buffer, wld_buffer)
 
 static bool context_flush(struct amdgpu_ctx *context);
+static bool context_submit(struct amdgpu_ctx *context);
 
 static void
 report(const char *what, int ret)
@@ -272,6 +374,81 @@ free_bo(amdgpu_bo_handle bo, amdgpu_va_handle va_handle, size_t size,
 	amdgpu_bo_va_op(bo, 0, rounded, va, 0, AMDGPU_VA_OP_UNMAP);
 	amdgpu_bo_free(bo);
 	amdgpu_va_range_free(va_handle);
+}
+
+static bool
+ib_slot_init(struct amdgpu_ctx *context, struct amdgpu_ib *slot,
+             uint32_t ip_type)
+{
+	int ret;
+
+	memset(slot, 0, sizeof(*slot));
+	if (!alloc_bo(context, IB_DWORDS * sizeof(uint32_t), 4096,
+	              AMDGPU_GEM_DOMAIN_GTT, 0,
+	              &slot->bo, &slot->va_handle, &slot->va))
+		return false;
+	ret = amdgpu_bo_cpu_map(slot->bo, (void **)&slot->map);
+	if (ret) {
+		report("amdgpu_bo_cpu_map(ib)", ret);
+		slot->map = NULL;
+		free_bo(slot->bo, slot->va_handle,
+		        IB_DWORDS * sizeof(uint32_t), slot->va);
+		memset(slot, 0, sizeof(*slot));
+		return false;
+	}
+	slot->ip_type = ip_type;
+	return true;
+}
+
+static void
+ib_slot_fini(struct amdgpu_ib *slot)
+{
+	if (slot->map)
+		amdgpu_bo_cpu_unmap(slot->bo);
+	if (slot->bo)
+		free_bo(slot->bo, slot->va_handle,
+		        IB_DWORDS * sizeof(uint32_t), slot->va);
+	memset(slot, 0, sizeof(*slot));
+}
+
+/* Optional GFX9 compute blend: enabled only with WLD_AMDGPU_COMPUTE=1 on a
+ * supported GPU (GFX9 Renoir/gfx90c with a compute ring).  Any failure here
+ * leaves compute_enabled false, so blend calls take the pixman path. */
+static void
+compute_setup(struct amdgpu_ctx *context)
+{
+	const char *env = getenv("WLD_AMDGPU_COMPUTE");
+	void *map = NULL;
+	int ret;
+
+	context->compute_enabled = false;
+	if (!context->compute_supported)
+		return;
+	if (!env || strcmp(env, "1") != 0)
+		return;
+	if (!ib_slot_init(context, &context->cib, AMDGPU_HW_IP_COMPUTE))
+		return;
+	if (!alloc_bo(context, 4096, 4096, AMDGPU_GEM_DOMAIN_VRAM,
+	              AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED,
+	              &context->shader_bo, &context->shader_va_handle,
+	              &context->shader_va)) {
+		ib_slot_fini(&context->cib);
+		return;
+	}
+	ret = amdgpu_bo_cpu_map(context->shader_bo, &map);
+	if (ret) {
+		report("amdgpu_bo_cpu_map(shader)", ret);
+		free_bo(context->shader_bo, context->shader_va_handle, 4096,
+		        context->shader_va);
+		context->shader_bo = NULL;
+		context->shader_va_handle = NULL;
+		ib_slot_fini(&context->cib);
+		return;
+	}
+	memset(map, 0, 4096);
+	memcpy(map, blend_region_cs_code, sizeof(blend_region_cs_code));
+	amdgpu_bo_cpu_unmap(context->shader_bo);
+	context->compute_enabled = true;
 }
 
 /* Address of the pixels the renderer should use: the shadow for scanout
@@ -400,6 +577,21 @@ driver_create_context(int drm_fd)
 		return NULL;
 	}
 
+	{
+		struct amdgpu_gpu_info gpu_info = { 0 };
+		struct drm_amdgpu_info_hw_ip comp_ip = { 0 };
+
+		amdgpu_query_gpu_info(context->dev, &gpu_info);
+		amdgpu_query_hw_ip_info(context->dev, AMDGPU_HW_IP_COMPUTE, 0,
+		                        &comp_ip);
+		context->compute_supported =
+		    gpu_info.family_id == AMDGPU_FAMILY_RV &&
+		    gpu_info.chip_external_rev == 0x91 &&
+		    comp_ip.hw_ip_version_major == 9 &&
+		    comp_ip.hw_ip_version_minor == 0 &&
+		    (comp_ip.available_rings & 1);
+	}
+
 	ret = amdgpu_query_hw_ip_info(context->dev, AMDGPU_HW_IP_DMA, 0,
 	                              &hw_ip);
 	if (ret || hw_ip.hw_ip_version_major != 4 ||
@@ -424,29 +616,18 @@ driver_create_context(int drm_fd)
 		goto error;
 	}
 
-	if (!alloc_bo(context, IB_DWORDS * sizeof(uint32_t), 4096,
-	              AMDGPU_GEM_DOMAIN_GTT, 0,
-	              &context->ib_bo, &context->ib_va_handle,
-	              &context->ib_va))
+	if (!ib_slot_init(context, &context->sib, AMDGPU_HW_IP_DMA))
 		goto error;
 
-	if ((ret = amdgpu_bo_cpu_map(context->ib_bo,
-	                             (void **)&context->ib))) {
-		report("amdgpu_bo_cpu_map", ret);
-		context->ib = NULL;
-		goto error;
-	}
+	compute_setup(context);
 
 	return &context->base;
 
 error:
 	if (context->syncobj)
 		drmSyncobjDestroy(drm_fd, context->syncobj);
-	if (context->ib)
-		amdgpu_bo_cpu_unmap(context->ib_bo);
-	if (context->ib_bo)
-		free_bo(context->ib_bo, context->ib_va_handle,
-		        IB_DWORDS * sizeof(uint32_t), context->ib_va);
+	ib_slot_fini(&context->cib);
+	ib_slot_fini(&context->sib);
 	if (context->cs)
 		amdgpu_cs_ctx_free(context->cs);
 	if (context->dev)
@@ -676,6 +857,8 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		fprintf(stderr, "wld: amdgpu stats: submits=%u "
 		        "wait_ms=%.1f drains=%u fills=%u copies=%u "
 		        "flush_full=%u flush_partial=%u copy_mb=%.1f "
+		        "| sdma/compute_submits=%u/%u compute_dispatches=%u "
+		        "blend_calls=%u gpu=%u cpu=%u blend_mpx=%.2f "
 		        "| internal/rend/export/map: "
 		        "submits=%u/%u/%u/%u calls=%u/%u/%u/%u "
 		        "wait_ms=%.1f/%.1f/%.1f/%.1f\n",
@@ -685,6 +868,13 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        context->stats.full_flushes,
 		        context->stats.partial_flushes,
 		        context->stats.copy_bytes / (1024.0 * 1024.0),
+		        context->stats.sdma_submits,
+		        context->stats.compute_submits,
+		        context->stats.compute_dispatches,
+		        context->stats.blend_calls,
+		        context->stats.blend_gpu,
+		        context->stats.blend_cpu,
+		        context->stats.blend_pixels / 1e6,
 		        context->stats.submits[0], context->stats.submits[1],
 		        context->stats.submits[2], context->stats.submits[3],
 		        context->stats.calls[0], context->stats.calls[1],
@@ -694,11 +884,12 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        context->stats.wait_ns[2] / 1e6,
 		        context->stats.wait_ns[3] / 1e6);
 	}
-if (context->ib)
-		amdgpu_bo_cpu_unmap(context->ib_bo);
-	if (context->ib_bo)
-		free_bo(context->ib_bo, context->ib_va_handle,
-		        IB_DWORDS * sizeof(uint32_t), context->ib_va);
+	if (context->shader_bo) {
+		free_bo(context->shader_bo, context->shader_va_handle, 4096,
+		        context->shader_va);
+	}
+	ib_slot_fini(&context->cib);
+	ib_slot_fini(&context->sib);
 	if (context->syncobj)
 		drmSyncobjDestroy(context->fd, context->syncobj);
 	if (context->cs)
@@ -788,6 +979,74 @@ transfer_note(struct amdgpu_ctx *context,
 	}
 }
 
+/* Wait for a slot's previous submission before overwriting its IB memory.
+ * The kernel reads user IBs in place, so the memory cannot be reused while
+ * a submitted job may still fetch from it. */
+static bool
+fence_wait_slot(struct amdgpu_ctx *context, struct amdgpu_ib *slot)
+{
+	struct amdgpu_cs_fence fence = { 0 };
+	uint32_t expired = 0;
+	int ret;
+
+	if (!slot->in_flight)
+		return true;
+	fence.context = context->cs;
+	fence.ip_type = slot->ip_type;
+	fence.ip_instance = 0;
+	fence.ring = 0;
+	fence.fence = slot->seq_no;
+	ret = amdgpu_cs_query_fence_status(&fence, FENCE_TIMEOUT_NS, 0,
+	                                   &expired);
+	if (ret || !expired) {
+		fprintf(stderr, "wld: amdgpu: %s IB fence timed out; filling, "
+		        "copying and blending on the CPU from now on\n",
+		        slot->ip_type == AMDGPU_HW_IP_COMPUTE ? "compute" :
+		                                                 "SDMA");
+		context->broken = true;
+		return false;
+	}
+	slot->in_flight = false;
+	return true;
+}
+
+/*
+ * Start (or keep) the open batch for `engine`.  Switching engines submits
+ * the batch that was open, so the two rings execute in program order through
+ * the submission dependency chain instead of interleaving out of order.
+ */
+static bool
+batch_begin(struct amdgpu_ctx *context, enum amdgpu_batch engine)
+{
+	struct amdgpu_ib *slot;
+
+	if (context->broken)
+		return false;
+	if (context->batch_engine == engine && context->batch_ib)
+		return true;
+	if (context->batch_ib) {
+		if (context->ib_cdw && !context_submit(context))
+			return false;
+		context->batch_engine = BATCH_NONE;
+		context->batch_ib = NULL;
+		context->ib = NULL;
+	}
+	slot = engine == BATCH_COMPUTE ? &context->cib : &context->sib;
+	if (!slot->bo) {
+		context->broken = true;
+		return false;
+	}
+	if (!fence_wait_slot(context, slot))
+		return false;
+	context->batch_engine = engine;
+	context->batch_ib = slot;
+	context->ib = slot->map;
+	context->ib_cdw = 0;
+	context->nbos = 0;
+	context->npending = 0;
+	return true;
+}
+
 /*
  * Make room for n dwords and register the buffers the packet references.
  * A flush drops the whole queue, the buffer list included, and the packet
@@ -800,10 +1059,12 @@ static bool
 ib_reserve(struct amdgpu_ctx *context, uint32_t n,
            struct amdgpu_buffer *dst, struct amdgpu_buffer *src)
 {
-	if (context->broken)
+	if (!batch_begin(context, BATCH_SDMA))
 		return false;
 	if (context->ib_cdw + n > IB_DWORDS || context->nbos + 2 > IB_BOS) {
 		if (!context_flush(context))
+			return false;
+		if (!batch_begin(context, BATCH_SDMA))
 			return false;
 	}
 	if (context->ib_cdw + n > IB_DWORDS)
@@ -990,21 +1251,30 @@ static bool
 context_submit(struct amdgpu_ctx *context)
 {
 	/* A scanout buffer with a shadow puts two BOs in the list. */
-	amdgpu_bo_handle handles[IB_BOS * 2 + 1];
-	struct drm_amdgpu_bo_list_entry entries[IB_BOS * 2 + 1];
+	amdgpu_bo_handle handles[IB_BOS * 2 + 2];
+	struct drm_amdgpu_bo_list_entry entries[IB_BOS * 2 + 2];
 	struct drm_amdgpu_cs_chunk_ib ib_chunk = { 0 };
 	struct drm_amdgpu_cs_chunk_sem out_sem = { 0 };
-	struct drm_amdgpu_cs_chunk chunks[2];
+	struct drm_amdgpu_cs_chunk_dep dep = { 0 };
+	struct amdgpu_cs_fence dep_fence = { 0 };
+	struct drm_amdgpu_cs_chunk chunks[3];
+	struct amdgpu_ib *slot = context->batch_ib;
+	bool compute = context->batch_engine == BATCH_COMPUTE;
 	uint32_t bo_list = 0;
 	uint64_t seq_no = 0;
-	unsigned i, nhandles = 1;
+	unsigned i, nhandles = 1, nchunks = 0;
 	int ret;
 
-	/* An IB packet must end on an 8 DW boundary (sdma_v4_0_ring_emit_ib). */
-	while (context->ib_cdw & 7)
-		context->ib[context->ib_cdw++] = SDMA_OP_NOP;
+	if (!slot || !context->ib_cdw)
+		return true;
 
-	{
+	/* An IB must end on an 8 DW boundary (sdma_v4_0_ring_emit_ib); the
+	 * compute ring takes compute NOPs, SDMA the one-DWORD NOP. */
+	while (context->ib_cdw & 7)
+		context->ib[context->ib_cdw++] =
+		    compute ? GFX_COMPUTE_NOP : SDMA_OP_NOP;
+
+	if (!compute) {
 		const char *d = getenv("WLD_AMDGPU_DUMP_IB");
 
 		if (d) {
@@ -1021,7 +1291,9 @@ context_submit(struct amdgpu_ctx *context)
 		}
 	}
 
-	handles[0] = context->ib_bo;
+	handles[0] = slot->bo;
+	if (compute)
+		handles[nhandles++] = context->shader_bo;
 	for (i = 0; i < context->nbos; ++i) {
 		handles[nhandles++] = context->bos[i]->bo;
 		if (context->bos[i]->has_shadow)
@@ -1066,20 +1338,34 @@ context_submit(struct amdgpu_ctx *context)
 		goto error;
 	}
 
-	ib_chunk.va_start = context->ib_va;
+	ib_chunk.va_start = slot->va;
 	ib_chunk.ib_bytes = context->ib_cdw * 4;
-	ib_chunk.ip_type = AMDGPU_HW_IP_DMA;
+	ib_chunk.ip_type = compute ? AMDGPU_HW_IP_COMPUTE : AMDGPU_HW_IP_DMA;
 	ib_chunk.ip_instance = 0;
 	ib_chunk.ring = 0;
-	chunks[0].chunk_id = AMDGPU_CHUNK_ID_IB;
-	chunks[0].length_dw = sizeof(ib_chunk) / 4;
-	chunks[0].chunk_data = (uint64_t)(uintptr_t)&ib_chunk;
+	chunks[nchunks].chunk_id = AMDGPU_CHUNK_ID_IB;
+	chunks[nchunks].length_dw = sizeof(ib_chunk) / 4;
+	chunks[nchunks].chunk_data = (uint64_t)(uintptr_t)&ib_chunk;
+	nchunks++;
 	out_sem.handle = context->syncobj;
-	chunks[1].chunk_id = AMDGPU_CHUNK_ID_SYNCOBJ_OUT;
-	chunks[1].length_dw = sizeof(out_sem) / 4;
-	chunks[1].chunk_data = (uint64_t)(uintptr_t)&out_sem;
+	chunks[nchunks].chunk_id = AMDGPU_CHUNK_ID_SYNCOBJ_OUT;
+	chunks[nchunks].length_dw = sizeof(out_sem) / 4;
+	chunks[nchunks].chunk_data = (uint64_t)(uintptr_t)&out_sem;
+	nchunks++;
+	if (context->last_fence.valid) {
+		dep_fence.context = context->cs;
+		dep_fence.ip_type = context->last_fence.ip_type;
+		dep_fence.ip_instance = 0;
+		dep_fence.ring = 0;
+		dep_fence.fence = context->last_fence.seq_no;
+		amdgpu_cs_chunk_fence_to_dep(&dep_fence, &dep);
+		chunks[nchunks].chunk_id = AMDGPU_CHUNK_ID_DEPENDENCIES;
+		chunks[nchunks].length_dw = sizeof(dep) / 4;
+		chunks[nchunks].chunk_data = (uint64_t)(uintptr_t)&dep;
+		nchunks++;
+	}
 
-	ret = amdgpu_cs_submit_raw2(context->dev, context->cs, bo_list, 2,
+	ret = amdgpu_cs_submit_raw2(context->dev, context->cs, bo_list, nchunks,
 	                            chunks, &seq_no);
 	amdgpu_bo_list_destroy_raw(context->dev, bo_list);
 	if (ret) {
@@ -1088,7 +1374,20 @@ context_submit(struct amdgpu_ctx *context)
 	}
 
 	context->stats.submits[context->flush_origin & 3]++;
+	if (compute)
+		context->stats.compute_submits++;
+	else
+		context->stats.sdma_submits++;
+	context->last_fence.valid = true;
+	context->last_fence.ip_type = ib_chunk.ip_type;
+	context->last_fence.seq_no = seq_no;
+	slot->in_flight = true;
+	slot->ip_type = ib_chunk.ip_type;
+	slot->seq_no = seq_no;
 	context->submitted = true;
+	context->batch_engine = BATCH_NONE;
+	context->batch_ib = NULL;
+	context->ib = NULL;
 	context->ib_cdw = 0;
 	context->nbos = 0;
 	context->npending = 0;
@@ -1098,6 +1397,9 @@ error:
 	context->ib_cdw = 0;
 	context->nbos = 0;
 	context->npending = 0;
+	context->batch_engine = BATCH_NONE;
+	context->batch_ib = NULL;
+	context->ib = NULL;
 	context->broken = true;
 	return false;
 }
@@ -1119,11 +1421,16 @@ context_wait(struct amdgpu_ctx *context)
 	    monotonic_ns() - t0;
 	context->submitted = false;
 	if (ret) {
-		fprintf(stderr, "wld: amdgpu: SDMA fence timed out; filling "
-		        "and copying on the CPU from now on\n");
+		fprintf(stderr, "wld: amdgpu: GPU fence timed out; falling "
+		        "back to the CPU from now on\n");
 		context->broken = true;
 		return false;
 	}
+	/* The chain of dependencies makes the latest fence cover every
+	 * earlier submission on both rings. */
+	context->last_fence.valid = false;
+	context->sib.in_flight = false;
+	context->cib.in_flight = false;
 	return true;
 }
 
@@ -1136,6 +1443,9 @@ context_flush(struct amdgpu_ctx *context)
 		context->ib_cdw = 0;
 		context->nbos = 0;
 		context->npending = 0;
+		context->batch_engine = BATCH_NONE;
+		context->batch_ib = NULL;
+		context->ib = NULL;
 		context->submitted = false;
 		return false;
 	}
@@ -1205,6 +1515,232 @@ cpu_copy(struct amdgpu_buffer *src, struct amdgpu_buffer *dst,
 	if (!same)
 		wld_unmap(&dst->base.base);
 	wld_unmap(&src->base.base);
+}
+
+/**** GFX9 compute blend ****/
+
+static bool
+compute_emit_sh_reg(struct amdgpu_ctx *context, uint32_t reg,
+                    const uint32_t *values, unsigned count)
+{
+	uint32_t *p;
+
+	if (context->ib_cdw + 2 + count > IB_DWORDS)
+		return false;
+	p = context->ib + context->ib_cdw;
+	p[0] = PKT3_COMPUTE(PKT3_SET_SH_REG, count);
+	p[1] = reg;
+	memcpy(&p[2], values, count * sizeof(uint32_t));
+	context->ib_cdw += 2 + count;
+	return true;
+}
+
+static bool
+compute_emit_sh_reg1(struct amdgpu_ctx *context, uint32_t reg, uint32_t value)
+{
+	return compute_emit_sh_reg(context, reg, &value, 1);
+}
+
+/* Append one DISPATCH_DIRECT (plus its COMPUTE_* register setup) for a
+ * rectangle of w*h pixels.  The caller has reserved space and registered the
+ * destination/source buffers in the batch's BO list. */
+static bool
+compute_dispatch_rect(struct amdgpu_ctx *context,
+                      uint64_t dst_ptr, uint64_t src_ptr,
+                      uint32_t dst_pitch, uint32_t src_pitch,
+                      uint32_t w, uint32_t h, uint32_t flags)
+{
+	const uint32_t zeros[3] = { 0, 0, 0 };
+	const uint32_t se[2] = { 0xffffffffu, 0xffffffffu };
+	const uint32_t pgm[2] = {
+		(uint32_t)(context->shader_va >> 8),
+		(uint32_t)(context->shader_va >> 40),
+	};
+	const uint32_t threads[3] = { COMPUTE_THREADS_X, 1, 1 };
+	uint32_t user[COMPUTE_USER_SGPR_COUNT] = { 0 };
+	uint32_t *p;
+
+	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS > IB_DWORDS)
+		return false;
+	user[0] = (uint32_t)dst_ptr;
+	user[1] = (uint32_t)(dst_ptr >> 32);
+	user[2] = (uint32_t)src_ptr;
+	user[3] = (uint32_t)(src_ptr >> 32);
+	user[4] = dst_pitch;
+	user[5] = src_pitch;
+	user[6] = w;
+	user[7] = flags;
+
+	if (!compute_emit_sh_reg(context, REG_COMPUTE_START_X, zeros, 3) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_TMPRING_SIZE, 0) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_STATIC_THREAD_MGMT_SE0,
+	                         se, 2) ||
+	    !compute_emit_sh_reg(context,
+	                         REG_COMPUTE_STATIC_THREAD_MGMT_SE0 + 3, se, 2) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_PGM_LO, pgm, 2) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_PGM_RSRC1,
+	                          COMPUTE_PGM_RSRC1) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_PGM_RSRC2,
+	                          COMPUTE_PGM_RSRC2) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_NUM_THREAD_X, threads, 3) ||
+	    !compute_emit_sh_reg1(context, REG_COMPUTE_RESOURCE_LIMITS, 0) ||
+	    !compute_emit_sh_reg(context, REG_COMPUTE_USER_DATA_0, user,
+	                         COMPUTE_USER_SGPR_COUNT))
+		return false;
+	p = context->ib + context->ib_cdw;
+	p[0] = PKT3_COMPUTE(PKT3_DISPATCH_DIRECT, 3);
+	p[1] = (w + COMPUTE_THREADS_X - 1) / COMPUTE_THREADS_X;
+	p[2] = h;
+	p[3] = 1;
+	p[4] = 1; /* COMPUTE_DISPATCH_INITIATOR.COMPUTE_SHADER_EN */
+	context->ib_cdw += 5;
+	context->stats.compute_dispatches++;
+	return true;
+}
+
+static bool
+blend_format_supported(uint32_t format)
+{
+	return format == WLD_FORMAT_ARGB8888 || format == WLD_FORMAT_XRGB8888;
+}
+
+/* Build the destination-space clip of wld_blend_region(): translated region
+ * intersected with the target bounds, the source bounds (pixman leaves
+ * pixels whose source is outside the image untouched) and the renderer
+ * clip.  Returns false when empty. */
+static bool
+blend_clip(struct wld_renderer *base, struct amdgpu_buffer *dst,
+           struct amdgpu_buffer *src, int32_t dst_x, int32_t dst_y,
+           pixman_region32_t *region, pixman_region32_t *clip)
+{
+	pixman_region32_init(clip);
+	pixman_region32_copy(clip, region);
+	pixman_region32_translate(clip, dst_x, dst_y);
+	pixman_region32_intersect_rect(clip, clip, 0, 0,
+	                               dst->base.base.width,
+	                               dst->base.base.height);
+	pixman_region32_intersect_rect(clip, clip, dst_x, dst_y,
+	                               src->base.base.width,
+	                               src->base.base.height);
+	if (base->clip_enabled) {
+		pixman_region32_t confinement;
+
+		pixman_region32_init_with_extents(&confinement, &base->clip);
+		pixman_region32_intersect(clip, clip, &confinement);
+		pixman_region32_fini(&confinement);
+	}
+	if (!pixman_region32_not_empty(clip)) {
+		pixman_region32_fini(clip);
+		return false;
+	}
+	return true;
+}
+
+static void
+renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
+                      int32_t dst_x, int32_t dst_y,
+                      pixman_region32_t *region)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+	struct amdgpu_ctx *context = renderer->context;
+	struct amdgpu_buffer *dst = renderer->target, *src;
+	pixman_region32_t clip;
+	pixman_box32_t *rects;
+	int nrects;
+	uint64_t dst_base_va, src_base_va, pixels = 0;
+	uint32_t dst_pitch, src_pitch, flags, need;
+	bool src_xrgb, dst_xrgb;
+	int i;
+
+	if (!dst || !region || !pixman_region32_not_empty(region))
+		return;
+	context->stats.blend_calls++;
+	if (src_base->base.impl != &wld_buffer_impl)
+		goto cpu;
+	src = amdgpu_buffer(&src_base->base);
+	if (!context->compute_enabled || context->broken || src == dst)
+		goto cpu;
+	if (!blend_format_supported(dst->base.base.format) ||
+	    !blend_format_supported(src->base.base.format))
+		goto cpu;
+	if (!blend_clip(base, dst, src, dst_x, dst_y, region, &clip))
+		return;
+	rects = pixman_region32_rectangles(&clip, &nrects);
+	for (i = 0; i < nrects; ++i)
+		pixels += (uint64_t)(rects[i].x2 - rects[i].x1) *
+		          (uint64_t)(rects[i].y2 - rects[i].y1);
+	if (pixels < compute_min_pixels || nrects == 0) {
+		pixman_region32_fini(&clip);
+		goto cpu;
+	}
+	need = (uint32_t)nrects * COMPUTE_DISPATCH_DWORDS;
+	if (!batch_begin(context, BATCH_COMPUTE)) {
+		pixman_region32_fini(&clip);
+		goto cpu;
+	}
+	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+		/* Flush before queuing any pixel of this call so a failure can
+		 * still fall back to the CPU without blending twice. */
+		if (!context_flush(context) ||
+		    !batch_begin(context, BATCH_COMPUTE)) {
+			pixman_region32_fini(&clip);
+			goto cpu;
+		}
+	}
+	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+		pixman_region32_fini(&clip);
+		goto cpu;
+	}
+	bo_use(context, dst);
+	bo_use(context, src);
+
+	dst_pitch = dst->base.base.pitch;
+	src_pitch = src->base.base.pitch;
+	dst_base_va = buffer_va(dst);
+	src_base_va = buffer_va(src);
+	src_xrgb = src->base.base.format == WLD_FORMAT_XRGB8888;
+	dst_xrgb = dst->base.base.format == WLD_FORMAT_XRGB8888;
+	flags = (src_xrgb ? COMPUTE_BLEND_FLAG_SRC_XRGB : 0) |
+	        (dst_xrgb ? COMPUTE_BLEND_FLAG_DST_XRGB : 0);
+	for (i = 0; i < nrects; ++i) {
+		int32_t x = rects[i].x1, y = rects[i].y1;
+		uint32_t w = (uint32_t)(rects[i].x2 - rects[i].x1);
+		uint32_t h = (uint32_t)(rects[i].y2 - rects[i].y1);
+		int32_t px = x - dst_x, py = y - dst_y;
+		uint64_t dptr, sptr;
+
+		if (px < 0 || py < 0 ||
+		    (uint32_t)px + w > src->base.base.width ||
+		    (uint32_t)py + h > src->base.base.height)
+			continue;
+		dptr = dst_base_va + (uint64_t)y * dst_pitch + (uint64_t)x * 4;
+		sptr = src_base_va + (uint64_t)py * src_pitch +
+		       (uint64_t)px * 4;
+		if (!compute_dispatch_rect(context, dptr, sptr, dst_pitch,
+		                           src_pitch, w, h, flags)) {
+			/* Reserved space should make this impossible; if it
+			 * happens, do not blend the same pixels again on the
+			 * CPU. */
+			fprintf(stderr, "wld: amdgpu: compute dispatch "
+			        "overflow\n");
+			context->broken = true;
+			pixman_region32_fini(&clip);
+			return;
+		}
+		shadow_damage_rect(dst, x, y, w, h);
+		context->stats.blend_pixels += (uint64_t)w * h;
+	}
+	context->stats.blend_gpu++;
+	pixman_region32_fini(&clip);
+	return;
+
+cpu:
+	context->stats.blend_cpu++;
+	/* If a submission failed, make sure whatever did reach the GPU is
+	 * done before pixman touches the same shadow memory. */
+	if (context->broken && context->submitted)
+		context_wait(context);
+	wld_blend_region_cpu(base, &src_base->base, dst_x, dst_y, region);
 }
 
 /**** Renderer ****/

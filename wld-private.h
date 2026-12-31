@@ -332,6 +332,17 @@ format_pixman_to_wld(pixman_format_code_t format)
 void default_fill_region(struct wld_renderer *renderer, uint32_t color,
                          pixman_region32_t *region);
 
+/*
+ * CPU pixman fallback for wld_blend_region(), also used by accelerated
+ * backends when the GPU path cannot take a call (unsupported format, small
+ * area, disabled by environment, broken engine).  Maps both buffers, blends
+ * with PIXMAN_OP_OVER clipped to the target and reports the damage.
+ */
+void wld_blend_region_cpu(struct wld_renderer *renderer,
+                          struct wld_buffer *buffer,
+                          int32_t dst_x, int32_t dst_y,
+                          pixman_region32_t *region);
+
 /**
  * This default copy_region method is implemented in terms of copy_rectangle.
  */
