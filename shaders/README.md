@@ -49,7 +49,6 @@ and `amd_dispatch_helpers.c` (MIT), cross-checked against Linux
 | `COMPUTE_NUM_THREAD_X/Y/Z` | `0x0e07..0x0e09` -> `0x207..0x209`; 64, 1, 1 | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_write2hw()` |
 | `COMPUTE_RESOURCE_LIMITS` | `0x0e15` -> `0x215`; 0 | `gc_9_0_offset.h`; IGT `amd_dispatch.c` |
 | `COMPUTE_USER_DATA_0..15` | `0x0e40..0x0e4f` -> `0x240..0x24f`; user SGPRs s0..s15 | `gc_9_0_offset.h`; LLVM AMDGPUUsage "Only allow 16 user SGPRs for compute on GFX9+"; IGT writes at `0x240`/`0x244` |
-| `PACKET3_ACQUIRE_MEM` | opcode `0x58`, count 5, 7 dwords total; `CP_COHER_CNTL=0x28c40000`, size `0xffffffff/0xffffff`, base 0, poll `0x0a` | `soc15d.h` lines 392-423; kernel `gfx_v9_0_emit_mem_sync()` `gfx_v9_0.c` lines 5726-5741 and compute ring funcs lines 7772/7783 |
 
 
 ## blend_region.comp.s (Phase 2)
@@ -90,38 +89,17 @@ clip regions, a draw rect partially off-screen, alpha 0/0x80/0xff and
 all-bytes-random inputs.
 
 
-### Cache policy (Phase 3; changed after the isolated measurements)
+### Cache policy (Phase 3)
 
-The first Phase 3 version carried `glc slc` on every global load/store
-(Vega 7nm ISA 8.1.10 GLC/SLC table: loads miss L1/L2, stores write through
-L1 and miss L2), so compute bypassed L1/L2 and needed no explicit flush.
-The isolated `test/blend-bench.c` measurements showed that path was slower
-than pixman at 64x64 and added a separate compute submission per frame, so
-the shader now uses the default cache policy and `amdgpu.c` brackets each
-compute batch with `PACKET3_ACQUIRE_MEM` invalidation/writeback packets:
-
-* Packet: `PACKET3_ACQUIRE_MEM` opcode `0x58`, count `5` (6 payload dwords),
-  layout in `soc15d.h` lines 392-423 (`CP_COHER_CNTL`, `COHER_SIZE`,
-  `COHER_SIZE_HI`, `COHER_BASE_LO`, `COHER_BASE_HI`, `POLL_INTERVAL`).
-* Payload values and `CP_COHER_CNTL` bits: exactly
-  `gfx_v9_0_emit_mem_sync()` in `gfx_v9_0.c` lines 5726-5741:
-  `SH_ICACHE_ACTION_ENA(1)<<29 | SH_KCACHE_ACTION_ENA(1)<<27 |
-  TC_ACTION_ENA(1)<<23 | TCL1_ACTION_ENA(1)<<22 |
-  TC_WB_ACTION_ENA(1)<<18` = `0x28c40000`; `COHER_SIZE=0xffffffff`,
-  `COHER_SIZE_HI=0xffffff`, `BASE=0`, `POLL_INTERVAL=0x0a`.
-* The GFX9 compute ring exposes this helper as both `.emit_mem_sync` and
-  `.emit_pipeline_sync` (`gfx_v9_0_ring_funcs_compute`, `gfx_v9_0.c` lines
-  7772/7783); `emit_pipeline_sync` emits `CS_PARTIAL_FLUSH` followed by
-  `emit_mem_sync`.  `amdgpu.c` emits the same sequence after every
-  `DISPATCH_DIRECT` and one `ACQUIRE_MEM` at the start of each compute batch
-  (before its first dispatch), so CPU/SDMA writes are invalidated before
-  compute reads and compute writes are written back and invalidated before
-  CPU/SDMA/next dispatch reads.
-* Coherence is rechecked by `test/blend-test.c`, `test/compute-blend-test.c`
-  (including the 70-source batching case and CPU-fallback run) and
-  `test/amdgpu_backend_test.c`; `test/blend-bench.c` also compares the
-  target checksum with the pixman path at every measured size (ARGB: full
-  32 bits; XRGB destination: RGB masked with `0x00ffffff`).
+Every `global_load_dword` / `global_store_dword` in `blend_region.comp.s`
+carries `glc slc`.  Origin: Vega 7nm ISA section 8.1.10 ("GLC Bit
+Explained") and the GLOBAL instruction field table (SLC bit 17: "System
+level coherent: bypass L2 cache"; GLC bit 16: loads miss L1, stores are
+write-through).  Loads miss L1 and L2, stores write through L1 and miss L2,
+so the compute blend is coherent with CPU writes into the cached GTT shadow
+and with SDMA fills/copies on the same memory without explicit cache
+flushes.  `test/blend-test.c` was rerun after adding the modifiers with the
+same zero-difference result.
 
 ### Backend integration (Phase 3)
 
