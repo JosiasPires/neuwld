@@ -121,6 +121,12 @@
 
 /* Indirect buffer: 64 KiB of packets, submitted as one chunk. */
 #define IB_DWORDS (16 * 1024)
+/* GPU timestamp trace: one 16-byte slot (start, end) per submitted batch.
+ * WLD_AMDGPU_GPU_TRACE=1 enables it and prints per-frame stage averages at
+ * context destroy; 16 extra IB dwords are reserved for the end marker. */
+#define GPU_TRACE_ENTRIES 4096u
+#define GPU_TRACE_BYTES (GPU_TRACE_ENTRIES * 16u)
+#define GPU_TRACE_RESERVE_DW 16u
 /* Buffers referenced by one submission (the IB itself is added separately). */
 #define IB_BOS 64
 #define FENCE_TIMEOUT_NS 2000000000ull
@@ -268,6 +274,21 @@ struct amdgpu_ctx {
 		uint64_t switch_wait_ns;
 	} stats;
 	unsigned flush_origin;
+	/* GPU timestamp trace (WLD_AMDGPU_GPU_TRACE=1). */
+	bool trace_enabled;
+	amdgpu_bo_handle trace_bo;
+	amdgpu_va_handle trace_va_handle;
+	uint64_t trace_va;
+	uint64_t *trace_map;
+	double trace_mhz;
+	unsigned trace_next;
+	int trace_open;
+	unsigned trace_fills0, trace_copies0, trace_dispatch0;
+	bool trace_scanout;
+	struct {
+		bool valid, compute, export, scanout;
+		unsigned fills, copies, dispatches;
+	} trace_recs[GPU_TRACE_ENTRIES];
 	/* Syncobj the kernel attaches the job fence to (SYNCOBJ_OUT chunk);
 	 * export_fence() hands out a sync_file for it and the wait happens
 	 * later, in buffer_map() or the next submission. */
@@ -444,6 +465,90 @@ ib_slot_fini(struct amdgpu_ib *slot)
 		free_bo(slot->bo, slot->va_handle,
 		        IB_DWORDS * sizeof(uint32_t), slot->va);
 	memset(slot, 0, sizeof(*slot));
+}
+
+static bool
+gpu_trace_init(struct amdgpu_ctx *context)
+{
+	const char *env = getenv("WLD_AMDGPU_GPU_TRACE");
+	void *map = NULL;
+	int ret;
+
+	if (!env || !*env || strcmp(env, "0") == 0)
+		return true;
+	if (!alloc_bo(context, GPU_TRACE_BYTES, 4096, AMDGPU_GEM_DOMAIN_GTT, 0,
+	              &context->trace_bo, &context->trace_va_handle,
+	              &context->trace_va))
+		return false;
+	ret = amdgpu_bo_cpu_map(context->trace_bo, &map);
+	if (ret) {
+		report("amdgpu_bo_cpu_map(trace)", ret);
+		free_bo(context->trace_bo, context->trace_va_handle,
+		        GPU_TRACE_BYTES, context->trace_va);
+		context->trace_bo = NULL;
+		context->trace_va_handle = NULL;
+		return false;
+	}
+	memset(map, 0, GPU_TRACE_BYTES);
+	context->trace_map = map;
+	context->trace_enabled = true;
+	context->trace_open = -1;
+	context->trace_mhz = 100.0;
+	{
+		uint64_t a = 0, b = 0;
+		struct timespec ts = { 0, 20000000 };
+
+		if (amdgpu_query_info(context->dev, AMDGPU_INFO_TIMESTAMP,
+		                      sizeof(a), &a) == 0) {
+			nanosleep(&ts, NULL);
+			if (amdgpu_query_info(context->dev, AMDGPU_INFO_TIMESTAMP,
+			                      sizeof(b), &b) == 0 && b > a)
+				context->trace_mhz = (double)(b - a) / 20000.0;
+		}
+	}
+	fprintf(stderr, "wld: amdgpu gpu-trace: enabled, timestamp clock %.3f MHz\n",
+	        context->trace_mhz);
+	return true;
+}
+
+static unsigned
+ib_limit(struct amdgpu_ctx *context)
+{
+	return context->trace_enabled ? IB_DWORDS - GPU_TRACE_RESERVE_DW :
+	                                IB_DWORDS;
+}
+
+static bool
+gpu_trace_emit_ts(struct amdgpu_ctx *context, bool compute, uint64_t addr)
+{
+	uint32_t *p;
+
+	if (!context->trace_enabled)
+		return true;
+	if (context->ib_cdw + (compute ? 8u : 3u) > IB_DWORDS)
+		return false;
+	p = context->ib + context->ib_cdw;
+	if (compute) {
+		/* PKT3_RELEASE_MEM, 8 DW: BOTTOM_OF_PIPE_TS, EOP index 5,
+		 * DATA_SEL=3 (64-bit GPU clock counter), INT_SEL=0, DST_SEL=MC.
+		 * Macros: soc15d.h PACKET3_RELEASE_MEM / EVENT_TYPE / EVENT_INDEX
+		 * / DATA_SEL; vega10_enum.h BOTTOM_OF_PIPE_TS=0x28. */
+		p[0] = (3u << 30) | (0x49u << 8) | 6u;
+		p[1] = 0x28u | (5u << 8);
+		p[2] = 3u << 29;
+		p[3] = (uint32_t)addr;
+		p[4] = (uint32_t)(addr >> 32);
+		p[5] = p[6] = p[7] = 0;
+		context->ib_cdw += 8;
+	} else {
+		/* SDMA_OP_TIMESTAMP / SUBOP_GET_GLOBAL (13/2): writes the
+		 * current GPU timestamp to an 8-byte aligned address. */
+		p[0] = 13u | (2u << 8);
+		p[1] = (uint32_t)(addr & ~7ull);
+		p[2] = (uint32_t)(addr >> 32);
+		context->ib_cdw += 3;
+	}
+	return true;
 }
 
 static uint64_t
@@ -681,6 +786,7 @@ driver_create_context(int drm_fd)
 
 	if (!ib_slot_init(context, &context->sib, AMDGPU_HW_IP_DMA))
 		goto error;
+	gpu_trace_init(context);
 
 	compute_setup(context);
 
@@ -902,6 +1008,79 @@ context_query_modifiers(struct wld_context *base, uint32_t format,
 	return 1;
 }
 
+static void
+gpu_trace_dump(struct amdgpu_ctx *context)
+{
+	unsigned n = context->trace_next < GPU_TRACE_ENTRIES ?
+	             context->trace_next : GPU_TRACE_ENTRIES;
+	double inv = 1.0 / context->trace_mhz;
+	unsigned frames = 0, batches = 0;
+	double cat_us[3] = { 0 }, cat_n[3] = { 0 };
+	double b_us[3] = { 0 }, b_n[3] = { 0 };
+	double frame_cat[3] = { 0 };
+	double frame_fills = 0, frame_copies = 0, frame_disp = 0;
+	double sum_frame_cat[3] = { 0 }, sum_frame_fill = 0, sum_frame_copy = 0,
+	       sum_frame_disp = 0, sum_span = 0;
+	double frame_first = 0, frame_last = 0;
+	unsigned i;
+
+	for (i = 0; i < n; ++i) {
+		uint64_t start, end;
+		double us;
+		int c;
+
+		if (!context->trace_recs[i].valid)
+			continue;
+		start = context->trace_map[i * 2];
+		end = context->trace_map[i * 2 + 1];
+		if (end <= start)
+			continue;
+		us = (double)(end - start) * inv;
+		c = context->trace_recs[i].compute ? 0 :
+		    context->trace_recs[i].scanout ? 2 : 1;
+		cat_us[c] += us;
+		cat_n[c]++;
+		b_us[c] += us;
+		b_n[c]++;
+		frame_cat[c] += us;
+		frame_fills += context->trace_recs[i].fills;
+		frame_copies += context->trace_recs[i].copies;
+		frame_disp += context->trace_recs[i].dispatches;
+		if (!frame_first)
+			frame_first = (double)start;
+		frame_last = (double)end;
+		batches++;
+		if (context->trace_recs[i].export) {
+			frames++;
+			for (int k = 0; k < 3; ++k) {
+				sum_frame_cat[k] += frame_cat[k];
+				frame_cat[k] = 0;
+			}
+			sum_frame_fill += frame_fills;
+			sum_frame_copy += frame_copies;
+			sum_frame_disp += frame_disp;
+			sum_span += (frame_last - frame_first) * inv;
+			frame_fills = frame_copies = frame_disp = 0;
+			frame_first = frame_last = 0;
+		}
+	}
+	fprintf(stderr, "wld: amdgpu gpu-trace: batches=%u frames=%u mhz=%.3f"
+	        " | per-frame_us: compute=%.1f sdma=%.1f scanout=%.1f span=%.1f"
+	        " | per-batch_us: compute=%.1f sdma=%.1f scanout=%.1f"
+	        " | per-frame_pkts: fills=%.1f copies=%.1f dispatches=%.1f\n",
+	        batches, frames, context->trace_mhz,
+	        frames ? sum_frame_cat[0] / frames : 0,
+	        frames ? sum_frame_cat[1] / frames : 0,
+	        frames ? sum_frame_cat[2] / frames : 0,
+	        frames ? sum_span / frames : 0,
+	        b_n[0] ? b_us[0] / b_n[0] : 0,
+	        b_n[1] ? b_us[1] / b_n[1] : 0,
+	        b_n[2] ? b_us[2] / b_n[2] : 0,
+	        frames ? sum_frame_fill / frames : 0,
+	        frames ? sum_frame_copy / frames : 0,
+	        frames ? sum_frame_disp / frames : 0);
+}
+
 void
 context_destroy(struct wld_context *base)
 {
@@ -909,6 +1088,8 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 
 	if (context->submitted)
 		context_wait(context);
+	if (context->trace_enabled)
+		gpu_trace_dump(context);
 	if (getenv("WLD_AMDGPU_STATS")) {
 		unsigned o, subs = 0;
 		uint64_t wait = 0;
@@ -959,6 +1140,12 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 	if (context->shader_bo) {
 		free_bo(context->shader_bo, context->shader_va_handle,
 		        SHADER_BO_SIZE, context->shader_va);
+	}
+	if (context->trace_bo) {
+		if (context->trace_map)
+			amdgpu_bo_cpu_unmap(context->trace_bo);
+		free_bo(context->trace_bo, context->trace_va_handle,
+		        GPU_TRACE_BYTES, context->trace_va);
 	}
 	ib_slot_fini(&context->cib);
 	ib_slot_fini(&context->sib);
@@ -1116,6 +1303,20 @@ batch_begin(struct amdgpu_ctx *context, enum amdgpu_batch engine)
 	context->ib_cdw = 0;
 	context->nbos = 0;
 	context->npending = 0;
+	if (context->trace_enabled) {
+		unsigned idx = context->trace_next++ % GPU_TRACE_ENTRIES;
+
+		context->trace_open = (int)idx;
+		context->trace_fills0 = context->stats.fills;
+		context->trace_copies0 = context->stats.copies;
+		context->trace_dispatch0 = context->stats.compute_dispatches;
+		context->trace_scanout = false;
+		if (!gpu_trace_emit_ts(context, engine == BATCH_COMPUTE,
+		                       context->trace_va + (uint64_t)idx * 16)) {
+			context->broken = true;
+			return false;
+		}
+	}
 	return true;
 }
 
@@ -1133,13 +1334,13 @@ ib_reserve(struct amdgpu_ctx *context, uint32_t n,
 {
 	if (!batch_begin(context, BATCH_SDMA))
 		return false;
-	if (context->ib_cdw + n > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+	if (context->ib_cdw + n > ib_limit(context) || context->nbos + 2 > IB_BOS) {
 		if (!context_flush(context))
 			return false;
 		if (!batch_begin(context, BATCH_SDMA))
 			return false;
 	}
-	if (context->ib_cdw + n > IB_DWORDS)
+	if (context->ib_cdw + n > ib_limit(context))
 		return false;
 	bo_use(context, dst);
 	if (src)
@@ -1323,8 +1524,8 @@ static bool
 context_submit(struct amdgpu_ctx *context)
 {
 	/* A scanout buffer with a shadow puts two BOs in the list. */
-	amdgpu_bo_handle handles[IB_BOS * 2 + 2];
-	struct drm_amdgpu_bo_list_entry entries[IB_BOS * 2 + 2];
+	amdgpu_bo_handle handles[IB_BOS * 2 + 4];
+	struct drm_amdgpu_bo_list_entry entries[IB_BOS * 2 + 4];
 	struct drm_amdgpu_cs_chunk_ib ib_chunk = { 0 };
 	struct drm_amdgpu_cs_chunk_sem out_sem = { 0 };
 	struct drm_amdgpu_cs_chunk_dep dep = { 0 };
@@ -1339,6 +1540,11 @@ context_submit(struct amdgpu_ctx *context)
 
 	if (!slot || !context->ib_cdw)
 		return true;
+
+	if (context->trace_enabled && context->trace_open >= 0 &&
+	    !gpu_trace_emit_ts(context, compute,
+	                       context->trace_va + (uint64_t)context->trace_open * 16 + 8))
+		goto error;
 
 	/* An IB must end on an 8 DW boundary (sdma_v4_0_ring_emit_ib); the
 	 * compute ring takes compute NOPs, SDMA the one-DWORD NOP. */
@@ -1366,6 +1572,8 @@ context_submit(struct amdgpu_ctx *context)
 	handles[0] = slot->bo;
 	if (compute)
 		handles[nhandles++] = context->shader_bo;
+	if (context->trace_enabled)
+		handles[nhandles++] = context->trace_bo;
 	for (i = 0; i < context->nbos; ++i) {
 		handles[nhandles++] = context->bos[i]->bo;
 		if (context->bos[i]->has_shadow)
@@ -1450,6 +1658,19 @@ context_submit(struct amdgpu_ctx *context)
 		context->stats.compute_submits++;
 	else
 		context->stats.sdma_submits++;
+	if (context->trace_enabled && context->trace_open >= 0) {
+		unsigned idx = (unsigned)context->trace_open;
+
+		context->trace_recs[idx].valid = true;
+		context->trace_recs[idx].compute = compute;
+		context->trace_recs[idx].export = context->flush_origin == 2;
+		context->trace_recs[idx].scanout = context->trace_scanout;
+		context->trace_recs[idx].fills = context->stats.fills - context->trace_fills0;
+		context->trace_recs[idx].copies = context->stats.copies - context->trace_copies0;
+		context->trace_recs[idx].dispatches =
+		    context->stats.compute_dispatches - context->trace_dispatch0;
+		context->trace_open = -1;
+	}
 	context->last_fence.valid = true;
 	context->last_fence.ip_type = ib_chunk.ip_type;
 	context->last_fence.seq_no = seq_no;
@@ -1472,6 +1693,7 @@ error:
 	context->batch_engine = BATCH_NONE;
 	context->batch_ib = NULL;
 	context->ib = NULL;
+	context->trace_open = -1;
 	context->broken = true;
 	return false;
 }
@@ -1597,7 +1819,7 @@ compute_emit_sh_reg(struct amdgpu_ctx *context, uint32_t reg,
 {
 	uint32_t *p;
 
-	if (context->ib_cdw + 2 + count > IB_DWORDS)
+	if (context->ib_cdw + 2 + count > ib_limit(context))
 		return false;
 	p = context->ib + context->ib_cdw;
 	p[0] = PKT3_COMPUTE(PKT3_SET_SH_REG, count);
@@ -1632,7 +1854,7 @@ compute_dispatch_rect(struct amdgpu_ctx *context,
 	uint32_t user[COMPUTE_USER_SGPR_COUNT] = { 0 };
 	uint32_t *p;
 
-	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS > IB_DWORDS)
+	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS > ib_limit(context))
 		return false;
 	user[0] = (uint32_t)dst_ptr;
 	user[1] = (uint32_t)(dst_ptr >> 32);
@@ -1696,7 +1918,7 @@ compute_dispatch_scaled(struct amdgpu_ctx *context,
 	uint32_t user[COMPUTE_USER_SGPR_COUNT] = { 0 };
 	uint32_t *p;
 
-	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS > IB_DWORDS)
+	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS > ib_limit(context))
 		return false;
 	user[0] = (uint32_t)dst_ptr;
 	user[1] = (uint32_t)(dst_ptr >> 32);
@@ -1822,7 +2044,7 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 		pixman_region32_fini(&clip);
 		goto cpu;
 	}
-	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+	if (context->ib_cdw + need > ib_limit(context) || context->nbos + 2 > IB_BOS) {
 		/* Flush before queuing any pixel of this call so a failure can
 		 * still fall back to the CPU without blending twice. */
 		if (!context_flush(context) ||
@@ -1831,7 +2053,7 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 			goto cpu;
 		}
 	}
-	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+	if (context->ib_cdw + need > ib_limit(context) || context->nbos + 2 > IB_BOS) {
 		pixman_region32_fini(&clip);
 		goto cpu;
 	}
@@ -1979,7 +2201,7 @@ renderer_blend_scaled(struct wld_renderer *base, struct buffer *src_base,
 		pixels += (uint64_t)w * (uint64_t)h;
 	}
 	if (overflow || pixels < context->compute_scaled_min_pixels ||
-	    (uint64_t)nrects * COMPUTE_DISPATCH_DWORDS > IB_DWORDS) {
+	    (uint64_t)nrects * COMPUTE_DISPATCH_DWORDS > ib_limit(context)) {
 		pixman_region32_fini(&clip);
 		goto cpu;
 	}
@@ -1988,14 +2210,14 @@ renderer_blend_scaled(struct wld_renderer *base, struct buffer *src_base,
 		pixman_region32_fini(&clip);
 		goto cpu;
 	}
-	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+	if (context->ib_cdw + need > ib_limit(context) || context->nbos + 2 > IB_BOS) {
 		if (!context_flush(context) ||
 		    !batch_begin(context, BATCH_COMPUTE)) {
 			pixman_region32_fini(&clip);
 			goto cpu;
 		}
 	}
-	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
+	if (context->ib_cdw + need > ib_limit(context) || context->nbos + 2 > IB_BOS) {
 		pixman_region32_fini(&clip);
 		goto cpu;
 	}
@@ -2398,6 +2620,8 @@ buffer_flush(struct buffer *base)
 	if (buffer->damage_whole) {
 		context->stats.full_flushes++;
 		context->stats.copy_bytes += (uint64_t)width * height * 4;
+		if (context->trace_enabled)
+			context->trace_scanout = true;
 		ok = !context->broken &&
 		     emit_rect(context, buffer, buffer->shadow_va, pitch, height,
 		               buffer, buffer->va + buffer->offset, pitch, height,
@@ -2414,6 +2638,8 @@ buffer_flush(struct buffer *base)
 			uint64_t off = (uint64_t)y1 * pitch + (uint64_t)x1 * 4;
 
 			context->stats.copy_bytes += (uint64_t)w * h * 4;
+			if (context->trace_enabled)
+				context->trace_scanout = true;
 			ok = !context->broken &&
 			     emit_rect(context, buffer,
 			               buffer->shadow_va + off, pitch, height,
