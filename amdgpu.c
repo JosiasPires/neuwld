@@ -123,7 +123,7 @@
  * per engine let a switch reuse a slot whose fence has already signalled,
  * instead of blocking the CPU on the previous submission on that ring. */
 #define IB_DWORDS (16 * 1024)
-#define IB_SLOTS 4u
+#define IB_SLOTS 2u
 /* Buffers referenced by one submission (the IB itself is added separately). */
 #define IB_BOS 64
 #define FENCE_TIMEOUT_NS 2000000000ull
