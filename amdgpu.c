@@ -71,6 +71,7 @@
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* SDMA 4.x opcodes: vega10_sdma_pkt_open.h lines 26-62. */
 #define SDMA_OP_NOP 0
@@ -122,6 +123,16 @@ struct amdgpu_ctx {
 		bool write;
 	} pending[64];
 	unsigned npending;
+	/* Optional counters (WLD_AMDGPU_STATS=1), printed at destroy.
+	 * Origin: 0 internal, 1 renderer flush, 2 export_fence, 3 buffer_map. */
+	struct {
+		unsigned calls[4], submits[4];
+		uint64_t wait_ns[4];
+		unsigned drains, fills, copies;
+		unsigned full_flushes, partial_flushes;
+		uint64_t copy_bytes;
+	} stats;
+	unsigned flush_origin;
 	/* Set when a submission failed or timed out: every later fill/copy
 	 * takes the CPU path instead. */
 	bool broken;
@@ -257,6 +268,15 @@ free_bo(amdgpu_bo_handle bo, amdgpu_va_handle va_handle, size_t size,
 
 /* Address of the pixels the renderer should use: the shadow for scanout
  * buffers, the BO itself otherwise (plus the import offset). */
+static uint64_t
+monotonic_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 static uint64_t
 buffer_va(struct amdgpu_buffer *buffer)
 {
@@ -627,9 +647,38 @@ context_query_modifiers(struct wld_context *base, uint32_t format,
 void
 context_destroy(struct wld_context *base)
 {
-	struct amdgpu_ctx *context = amdgpu_ctx(base);
+struct amdgpu_ctx *context = amdgpu_ctx(base);
 
-	if (context->ib)
+	if (getenv("WLD_AMDGPU_STATS")) {
+		unsigned o, subs = 0;
+		uint64_t wait = 0;
+
+		for (o = 0; o < 4; ++o) {
+			subs += context->stats.submits[o];
+			wait += context->stats.wait_ns[o];
+		}
+		fprintf(stderr, "wld: amdgpu stats: submits=%u "
+		        "wait_ms=%.1f drains=%u fills=%u copies=%u "
+		        "flush_full=%u flush_partial=%u copy_mb=%.1f "
+		        "| internal/rend/export/map: "
+		        "submits=%u/%u/%u/%u calls=%u/%u/%u/%u "
+		        "wait_ms=%.1f/%.1f/%.1f/%.1f\n",
+		        subs, wait / 1e6,
+		        context->stats.drains, context->stats.fills,
+		        context->stats.copies,
+		        context->stats.full_flushes,
+		        context->stats.partial_flushes,
+		        context->stats.copy_bytes / (1024.0 * 1024.0),
+		        context->stats.submits[0], context->stats.submits[1],
+		        context->stats.submits[2], context->stats.submits[3],
+		        context->stats.calls[0], context->stats.calls[1],
+		        context->stats.calls[2], context->stats.calls[3],
+		        context->stats.wait_ns[0] / 1e6,
+		        context->stats.wait_ns[1] / 1e6,
+		        context->stats.wait_ns[2] / 1e6,
+		        context->stats.wait_ns[3] / 1e6);
+	}
+if (context->ib)
 		amdgpu_bo_cpu_unmap(context->ib_bo);
 	if (context->ib_bo)
 		free_bo(context->ib_bo, context->ib_va_handle,
@@ -759,7 +808,9 @@ emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
 			/* One-DWORD NOP drains the pending transfers. */
 			context->ib[context->ib_cdw++] = SDMA_OP_NOP;
 			context->npending = 0;
+			context->stats.drains++;
 		}
+		context->stats.fills++;
 		p = context->ib + context->ib_cdw;
 		p[0] = SDMA_CONST_FILL_DW;
 		p[1] = (uint32_t)dst;
@@ -823,7 +874,9 @@ emit_rect(struct amdgpu_ctx *context,
 				/* One-DWORD NOP drains the pending transfers. */
 				context->ib[context->ib_cdw++] = SDMA_OP_NOP;
 				context->npending = 0;
+				context->stats.drains++;
 			}
+			context->stats.copies++;
 			p = context->ib + context->ib_cdw;
 			p[0] = SDMA_COPY_SUBWIN;
 			p[1] = (uint32_t)s;
@@ -847,6 +900,46 @@ emit_rect(struct amdgpu_ctx *context,
 
 /**** Submission ****/
 
+/* WLD_AMDGPU_DUMP_IB=1: print the packet sequence of the first submits. */
+static void
+dump_ib(struct amdgpu_ctx *context)
+{
+	uint32_t i = 0, run = 0;
+	char last = 0;
+
+	while (i < context->ib_cdw) {
+		uint32_t h = context->ib[i];
+		char kind;
+		uint32_t size;
+
+		if (h == SDMA_CONST_FILL_DW) {
+			kind = 'F';
+			size = 5;
+		} else if (h == SDMA_COPY_SUBWIN) {
+			kind = 'C';
+			size = 13;
+		} else if (h == SDMA_OP_NOP) {
+			kind = 'N';
+			size = 1;
+		} else {
+			kind = '?';
+			size = 1;
+		}
+		if (kind == last) {
+			run++;
+		} else {
+			if (run)
+				fprintf(stderr, "%c%u ", last, run);
+			last = kind;
+			run = 1;
+		}
+		i += size;
+	}
+	if (run)
+		fprintf(stderr, "%c%u", last, run);
+	fprintf(stderr, "\n");
+}
+
 static bool
 context_flush(struct amdgpu_ctx *context)
 {
@@ -858,8 +951,10 @@ context_flush(struct amdgpu_ctx *context)
 	amdgpu_bo_list_handle list = NULL;
 	uint32_t expired = 0;
 	unsigned i, nhandles = 1;
+	uint64_t t0;
 	int ret;
 
+	context->stats.calls[context->flush_origin & 3]++;
 	if (context->broken) {
 		context->ib_cdw = 0;
 		context->nbos = 0;
@@ -872,6 +967,23 @@ context_flush(struct amdgpu_ctx *context)
 	/* An IB packet must end on an 8 DW boundary (sdma_v4_0_ring_emit_ib). */
 	while (context->ib_cdw & 7)
 		context->ib[context->ib_cdw++] = SDMA_OP_NOP;
+
+	{
+		const char *d = getenv("WLD_AMDGPU_DUMP_IB");
+
+		if (d) {
+			unsigned first = (unsigned)strtoul(d, NULL, 10);
+			unsigned n = 0, o;
+
+			for (o = 0; o < 4; ++o)
+				n += context->stats.submits[o];
+			if (n >= first && n < first + 4) {
+				fprintf(stderr, "wld: amdgpu ib#%u (%u dw): ",
+				        n, context->ib_cdw);
+				dump_ib(context);
+			}
+		}
+	}
 
 	handles[0] = context->ib_bo;
 	for (i = 0; i < context->nbos; ++i) {
@@ -927,8 +1039,12 @@ context_flush(struct amdgpu_ctx *context)
 	fence.ip_instance = 0;
 	fence.ring = 0;
 	fence.fence = request.seq_no;
+	context->stats.submits[context->flush_origin & 3]++;
+	t0 = monotonic_ns();
 	ret = amdgpu_cs_query_fence_status(&fence, FENCE_TIMEOUT_NS, 0,
 	                                   &expired);
+	context->stats.wait_ns[context->flush_origin & 3] +=
+	    monotonic_ns() - t0;
 	amdgpu_bo_list_destroy(list);
 	context->ib_cdw = 0;
 	context->nbos = 0;
@@ -1143,7 +1259,9 @@ renderer_flush(struct wld_renderer *base)
 {
 	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
 
+	renderer->context->flush_origin = 1;
 	context_flush(renderer->context);
+	renderer->context->flush_origin = 0;
 }
 
 /*
@@ -1175,7 +1293,9 @@ renderer_export_fence(struct wld_renderer *base)
 
 	/* Submit and wait; once context_flush returns everything queued has
 	 * completed, which is what returning -1 reports. */
+	renderer->context->flush_origin = 2;
 	context_flush(renderer->context);
+	renderer->context->flush_origin = 0;
 	return -1;
 }
 
@@ -1196,8 +1316,11 @@ buffer_map(struct buffer *base)
 	int ret;
 
 	/* Complete queued GPU work before the CPU looks at the pixels. */
-	if (!buffer->context->broken)
+	if (!buffer->context->broken) {
+		buffer->context->flush_origin = 3;
 		context_flush(buffer->context);
+		buffer->context->flush_origin = 0;
+	}
 
 	/* An imported dma-buf can still be written by its exporter. */
 	if (buffer->imported) {
@@ -1311,6 +1434,8 @@ buffer_flush(struct buffer *base)
 	if (!buffer->has_shadow)
 		return;
 	if (buffer->damage_whole) {
+		context->stats.full_flushes++;
+		context->stats.copy_bytes += (uint64_t)width * height * 4;
 		ok = !context->broken &&
 		     emit_rect(context, buffer, buffer->shadow_va, pitch, height,
 		               buffer, buffer->va + buffer->offset, pitch, height,
@@ -1319,12 +1444,14 @@ buffer_flush(struct buffer *base)
 		pixman_box32_t *boxes;
 		int n, i;
 
+		context->stats.partial_flushes++;
 		boxes = pixman_region32_rectangles(&buffer->damage, &n);
 		for (i = 0; i < n && ok; ++i) {
 			int32_t x1 = boxes[i].x1, y1 = boxes[i].y1;
 			uint32_t w = boxes[i].x2 - x1, h = boxes[i].y2 - y1;
 			uint64_t off = (uint64_t)y1 * pitch + (uint64_t)x1 * 4;
 
+			context->stats.copy_bytes += (uint64_t)w * h * 4;
 			ok = !context->broken &&
 			     emit_rect(context, buffer,
 			               buffer->shadow_va + off, pitch, height,
