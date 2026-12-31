@@ -127,16 +127,16 @@ make_transform(pixman_transform_t *t, const struct wld_rect *dst,
 
 /* Direct pixman reference with the same clipping as wld_blend_scaled(). */
 static void
-ref_scaled(uint32_t *dst, int dw, int dh, uint32_t dfmt,
-           const uint32_t *src, int sw, int sh, uint32_t sfmt,
+ref_scaled(uint32_t *dst, int dw, int dh, int dpitch, uint32_t dfmt,
+           const uint32_t *src, int sw, int sh, int spitch, uint32_t sfmt,
            const struct wld_rect *dr, const struct wld_frect *sr,
            const pixman_box32_t *rclip)
 {
 	pixman_image_t *si = pixman_image_create_bits(pfmt(sfmt), sw, sh,
 	                                              (uint32_t *)(uintptr_t)src,
-	                                              sw * 4);
+	                                              spitch);
 	pixman_image_t *di = pixman_image_create_bits(pfmt(dfmt), dw, dh,
-	                                              dst, dw * 4);
+	                                              dst, dpitch);
 	pixman_transform_t t;
 	pixman_region32_t clip;
 
@@ -180,7 +180,8 @@ scaled_case(struct wld_context *ctx, struct wld_renderer *renderer,
 	if (!d0 || !sp || !ref || !snapshot(dst, d0) || !snapshot(src, sp))
 		goto out;
 	memcpy(ref, d0, (size_t)dst->pitch / 4 * dh * 4);
-	ref_scaled(ref, dw, dh, dfmt, sp, sw, sh, sfmt, &dr, &sr, rclip);
+	ref_scaled(ref, dw, dh, dst->pitch, dfmt, sp, sw, sh, src->pitch, sfmt,
+	           &dr, &sr, rclip);
 
 	wld_set_target_buffer(renderer, dst);
 	if (rclip)
