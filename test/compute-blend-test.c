@@ -382,7 +382,7 @@ test_shadow(struct wld_context *ctx, struct wld_renderer *renderer,
 {
 	const uint32_t W = 32, H = 16;
 	struct wld_buffer *s = NULL, *real = NULL, *src = NULL, *pat = NULL;
-	uint32_t *ref = NULL, *sp = NULL, *pp = NULL;
+	uint32_t *ref = NULL, *sp = NULL, *pp = NULL, *pre = NULL;
 	int dp, spx, ppx;
 	pixman_region32_t region;
 	union wld_object object;
@@ -417,7 +417,8 @@ test_shadow(struct wld_context *ctx, struct wld_renderer *renderer,
 	ref = calloc((size_t)dp * H, 4);
 	sp = calloc((size_t)spx * 10, 4);
 	pp = calloc((size_t)ppx * 8, 4);
-	if (!ref || !sp || !pp)
+	pre = calloc((size_t)dp * H, 4);
+	if (!ref || !sp || !pp || !pre)
 		goto out;
 	if (!snapshot(src, sp) || !snapshot(pat, pp))
 		goto out;
@@ -426,6 +427,8 @@ test_shadow(struct wld_context *ctx, struct wld_renderer *renderer,
 	ref_fill(ref, dp, 0, 0, W, H, 0xff101010);
 	wld_copy_rectangle(renderer, pat, 4, 1, 0, 0, 12, 6);
 	ref_copy(ref, dp, 4, 1, pp, ppx, 0, 0, 12, 6);
+	if (!snapshot(s, pre)) /* flushes fill+copy, keeps the target */
+		goto out;
 	pixman_region32_init_rects(&region, (pixman_box32_t[]){
 		{ 0, 0, 8, 4 }, { 10, 5, 18, 9 } }, 2);
 	wld_blend_region(renderer, src, 12, 2, &region);
@@ -437,32 +440,14 @@ test_shadow(struct wld_context *ctx, struct wld_renderer *renderer,
 		goto out;
 	if (!compare_buf(real, ref, "shadow_real"))
 		goto out;
-	{
-		const uint32_t *p0 = ref; /* just to check blend really changed */
-		(void)p0;
-		if (!wld_map(real))
-			goto out;
-		{
-			const uint32_t *row1 = (const uint32_t *)
-			    ((const uint8_t *)real->map + real->pitch);
-			uint32_t cpx = row1[5];
-			uint32_t bpx = ((const uint32_t *)
-			    ((const uint8_t *)real->map + 3 * real->pitch))[13];
-
-			wld_unmap(real);
-			if (cpx != pp[1] ||
-			    bpx == pp[ppx * 2 + 9] ||
-			    bpx == 0xff101010) {
-				printf("shadow %s: content %08x %08x\n",
-				       mode, cpx, bpx);
-				goto out;
-			}
-		}
+	if (memcmp(pre, ref, (size_t)dp * H * 4) == 0) {
+		printf("shadow %s: blend changed nothing\n", mode);
+		goto out;
 	}
 	ok = true;
 out:
 	unsetenv("WLD_AMDGPU_SCANOUT");
-	free(ref); free(sp); free(pp);
+	free(ref); free(sp); free(pp); free(pre);
 	if (real) wld_buffer_unreference(real);
 	if (pat) wld_buffer_unreference(pat);
 	if (src) wld_buffer_unreference(src);
