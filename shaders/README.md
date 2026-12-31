@@ -1,0 +1,75 @@
+# GFX9 compute shaders for the amdgpu backend
+
+Development-time only: the `.comp.s` sources are assembled with LLVM's
+`llvm-mc` (tested with 23.1.7) for `gfx90c`; the generated `.bin` (raw
+`.text`, little-endian dwords) and `.bin.h` (byte array embedded by the C
+code) are versioned next to the source.  Neither the library nor its tests
+run or link LLVM, Mesa, GL or Vulkan: at runtime only `libdrm_amdgpu` and the
+kernel's `amdgpu` driver are used.
+
+Regenerate everything:
+
+```sh
+LLVM_MC=/path/to/llvm-mc LLVM_OBJCOPY=/path/to/llvm-objcopy sh shaders/assemble.sh
+```
+
+or, from a directory that has them in `PATH` (LLVM 23.1.7):
+
+```sh
+sh shaders/assemble.sh
+```
+
+## Target
+
+Ryzen 7 5700U (Renoir/Lucienne, PCI 0x164c): `amdgpu_query_gpu_info()` reports
+`family_id = 142` (`AMDGPU_FAMILY_RV`, Mesa `CHIP_RENOIR`), `chip_external_rev
+= 0x91`; `amdgpu_query_hw_ip_info()` reports GFX IP 9.0 (`gfx_v9_0` in the
+kernel) and SDMA 4.0 (`sdma_v4_0`).  LLVM's target for this GPU is `gfx90c`
+and the kernel exposes four compute rings (`available_rings = 0xf`).  The
+shader is only used on this family: any other GPU falls back to pixman.
+
+## Packet and register provenance
+
+Raw PM4 on the compute ring, as in IGT's `lib/amdgpu/amd_dispatch.c` (MIT)
+and `amd_dispatch_helpers.c` (MIT), cross-checked against Linux
+`drivers/gpu/drm/amd/amdgpu/gfx_v9_0.c` and Mesa's radv
+(`src/amd/vulkan/radv_cmd_buffer.c`, `radv_shader.c`, MIT):
+
+| Item | Value | Source |
+| --- | --- | --- |
+| `PACKET3_SET_SH_REG` | opcode `0x76`, count in bits 29:16, type 3 in 31:30, compute bit (`| 2`, `PKT3_SHADER_TYPE_S(1)` in radv) in bit 1 | IGT `amd_PM4.h` `PACKET3_COMPUTE()`; radv `radv_cmd_buffer.c` `PKT3_SHADER_TYPE_S(1)`; hrx-system `pm4/dispatch.md` ("PAL's SET_SH_REG builder uses opcode 0x76") |
+| `PACKET3_DISPATCH_DIRECT` | opcode `0x15`, 3 payload dwords (x, y, z workgroup counts) + `COMPUTE_DISPATCH_INITIATOR` | IGT `amd_dispatch.c`; hrx-system `pm4/dispatch.md` (header `0xc0031502`, `COMPUTE_SHADER_EN` = bit 0); `gc_9_0_sh_mask.h` `COMPUTE_DISPATCH_INITIATOR__COMPUTE_SHADER_EN__SHIFT 0` |
+| SH register offset | `mmCOMPUTE_* - 0xc00` (`PACKET3_SET_SH_REG_START`) | kernel `gfx_v9_0.c` `- PACKET3_SET_SH_REG_START`; IGT subtracts `0x2c00` from the `0x2e00` block (same 0xc00 delta) |
+| `COMPUTE_START_X/Y/Z` | `0x0e04..0x0e06` -> SH `0x204..0x206`; clear to 0 | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_init()` |
+| `COMPUTE_TMPRING_SIZE` | `0x0e18` -> `0x218`; 0 (no scratch) | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_init()` |
+| `COMPUTE_STATIC_THREAD_MGMT_SE0..3` | `0x0e16..0x0e19` -> `0x216..0x219`; `0xffffffff` | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_write_cumask()` (GFX9 branch) |
+| `COMPUTE_PGM_LO/HI` | `0x0e0c..0x0e0d` -> `0x20c`; program entry in 256-byte units (`va >> 8`, low then high) | kernel `gfx_v9_0.c` `gpu_addr = ib->gpu_addr >> 8`; IGT `amdgpu_dispatch_write2hw()` |
+| `COMPUTE_PGM_RSRC1` | `0x0e12` -> `0x212`; `0x000C0081`: VGPRS=1 (8 VGPRs, granularity 4), SGPRS=2 (24 SGPRs, `(n-1)/8`), FLOAT_MODE=0xC0 | `gc_9_0_sh_mask.h` field shifts; radv `radv_shader.c` `S_00B228_SGPRS((num_sgprs - 1) / 8)`; IGT `0x000C0041` (same with SGPRS=1) |
+| `COMPUTE_PGM_RSRC2` | `0x0e13` -> `0x213`; `0xA0`: USER_SGPR=16 (bits 5:1), TGID_X_EN=1 (bit 7) | `gc_9_0_sh_mask.h`; LLVM AMDGPUUsage "Kernel Descriptor" `USER_SGPR_COUNT` / `ENABLE_SGPR_WORKGROUP_ID_X` |
+| `COMPUTE_NUM_THREAD_X/Y/Z` | `0x0e07..0x0e09` -> `0x207..0x209`; 64, 1, 1 | `gc_9_0_offset.h`; IGT `amdgpu_dispatch_write2hw()` |
+| `COMPUTE_RESOURCE_LIMITS` | `0x0e15` -> `0x215`; 0 | `gc_9_0_offset.h`; IGT `amd_dispatch.c` |
+| `COMPUTE_USER_DATA_0..15` | `0x0e40..0x0e4f` -> `0x240..0x24f`; user SGPRs s0..s15 | `gc_9_0_offset.h`; LLVM AMDGPUUsage "Only allow 16 user SGPRs for compute on GFX9+"; IGT writes at `0x240`/`0x244` |
+
+## Instruction and ABI provenance
+
+* `v_and_b32_e32`, `v_lshl_add_u32`, `v_lshlrev_b32_e32`, `v_mov_b32_e32`,
+  `global_store_dwordx4`, `s_waitcnt`, `s_endpgm`: Vega 7nm ISA (26 Nov 2019)
+  chapters 12 (VALU) and 13 (GDS/GLOBAL); encodings produced by LLVM 23.1.7
+  `llvm-mc -mcpu=gfx90c`.
+* `v0` initial work-item id and SGPR order (user SGPRs first, then Work-Group
+  Id X when `TGID_X_EN`): LLVM AMDGPUUsage "AMDGPU Initial Kernel Execution
+  State" (Packed Work-Item ID Method; SGPR Register Set Up Order).
+
+## Licences of the references
+
+* Linux kernel `gc_9_0_offset.h`, `gc_9_0_sh_mask.h`, `gfx_v9_0.c`: AMD
+  MIT-style permission notice in each file (the kernel as a whole is
+  GPL-2.0; only the documented register/sequence facts are used here).
+* IGT (`amd_dispatch.c`, `amd_dispatch_helpers.c`, `amd_shaders.c`,
+  `amd_PM4.h`): MIT.
+* Mesa (`radv_cmd_buffer.c`, `radv_shader.c`, `ac_gpu_info.c`): MIT.
+* LLVM documentation and `llvm-mc`: Apache-2.0 WITH LLVM-exception
+  (development-time assembler only).
+* ROCm/hrx-system `docs/reference/amd/gpu/pm4/dispatch.md`: Apache-2.0.
+* "Vega" 7nm Shader ISA (AMD, 26 Nov 2019): AMD reference document, cited
+  only; no text or tables copied.
