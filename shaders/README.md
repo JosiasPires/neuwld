@@ -50,6 +50,44 @@ and `amd_dispatch_helpers.c` (MIT), cross-checked against Linux
 | `COMPUTE_RESOURCE_LIMITS` | `0x0e15` -> `0x215`; 0 | `gc_9_0_offset.h`; IGT `amd_dispatch.c` |
 | `COMPUTE_USER_DATA_0..15` | `0x0e40..0x0e4f` -> `0x240..0x24f`; user SGPRs s0..s15 | `gc_9_0_offset.h`; LLVM AMDGPUUsage "Only allow 16 user SGPRs for compute on GFX9+"; IGT writes at `0x240`/`0x244` |
 
+
+## blend_region.comp.s (Phase 2)
+
+One thread per pixel, 64-thread workgroups, 2D grid (`x = wgid_x*64 + tid_x`,
+`y = wgid_y`; lanes with `x >= width` are masked off with `s_and_b64 exec,
+exec, vcc`).  User SGPRs: `s0:1` dst pointer, `s2:3` src pointer, `s4`
+dst_pitch, `s5` src_pitch, `s6` width, `s7` flags (bit0 src XRGB, bit1 dst
+XRGB), `s8..s15` zero; `s16`/`s17` are Work-Group Id X/Y
+(`PGM_RSRC2 = 0x1a0`: USER_SGPR=16, TGID_X_EN, TGID_Y_EN).  `PGM_RSRC1 =
+0x000c0084`: VGPRS=4 (20 VGPRs: v0..v16, granularity 4 from Mesa
+`radv_shader_encode_vgprs`/`wave64_vgpr_encode_granularity=4`), SGPRS=2
+(24 SGPRs for s0..s17 + VCC, `(n-1)/8`), FLOAT_MODE=0xC0.
+
+The arithmetic is the exact pixman formula (pixman 0.46.4, MIT):
+
+* `pixman-combine32.h`: `MUL_UN8(a,b) = (t + (t >> 8)) >> 8` with
+  `t = a*b + 0x80`; `UN8_rb_MUL_UN8` does R/B (and A/G) together in 16-bit
+  lanes; `UN8_rb_ADD_UN8_rb` saturates each byte to 255.
+* `pixman-fast-path.c` `over()` and `fast_composite_over_8888_8888()`:
+  `a_inv = ~src >> 24`, then `over(dst, a_inv, src)`; the same formula is
+  used for `a8r8g8b8` and `x8r8g8b8` destinations (the fast path writes all
+  32 bits, including the alpha byte read from the destination).
+* `pixman-sse2.c` `sse2_composite_over_8888_8888` -> `pixman-combine32`
+  rounding is identical (verified against the library for 800000 random
+  (src, dst) pairs over the four format combinations: zero mismatches).
+* XRGB source: with an ARGB destination pixman's general path converts the
+  x8 source with alpha `0xff` (`pixman-access.c` `convert_pixel`: a_from_bits
+  = 0 -> default ~0); with an XRGB destination the SSE2 fast path
+  `PIXMAN_STD_FAST_PATH (OVER, x8r8g8b8, null, x8r8g8b8,
+  sse2_composite_copy_area)` (`pixman-sse2.c:6215`) copies the raw 32-bit
+  word, which is what the shader does (`flags` bit0+bit1).
+
+Test: `test/blend-test.c` compares every byte of source, destination padding
+and guard with pixman for ARGB/XRGB combinations, offsets, padded odd
+pitches, odd sizes (1x1, 63x17, 65x3, 127x2), rectangular and two-rectangle
+clip regions, a draw rect partially off-screen, alpha 0/0x80/0xff and
+all-bytes-random inputs.
+
 ## Instruction and ABI provenance
 
 * `v_and_b32_e32`, `v_lshl_add_u32`, `v_lshlrev_b32_e32`, `v_mov_b32_e32`,
