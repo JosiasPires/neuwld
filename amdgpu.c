@@ -49,7 +49,6 @@
 #include <amdgpu.h>
 #include <amdgpu_drm.h>
 #include <drm_fourcc.h>
-#include <xf86drm.h>
 
 #include <errno.h>
 #include <poll.h>
@@ -230,6 +229,11 @@ buffer_handle(struct amdgpu_buffer *buffer, uint32_t *handle)
 		uint32_t gem;
 		int ret;
 
+		/* amdgpu_bo_export(kms) returns bo->handle, the BO's own GEM
+		 * handle ("*shared_handle = bo->handle" in libdrm's
+		 * amdgpu_bo.c).  It belongs to libdrm's BO: free_bo() (the
+		 * VA unmap) and amdgpu_bo_free() use it, so it must not be
+		 * closed here. */
 		ret = amdgpu_bo_export(buffer->bo,
 		                       amdgpu_bo_handle_type_kms, &gem);
 		if (ret) {
@@ -529,46 +533,63 @@ context_destroy(struct wld_context *base)
 
 /**** SDMA packets ****/
 
-static void
-bo_use(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer)
+static bool
+bo_queued(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer)
 {
 	unsigned i;
 
 	for (i = 0; i < context->nbos; ++i)
 		if (context->bos[i] == buffer)
-			return;
-	if (context->nbos == IB_BOS) {
-		/* Full: finish this batch before adding to the next one. */
-		context_flush(context);
-		if (context->broken)
-			return;
-	}
-	context->bos[context->nbos++] = buffer;
+			return true;
+	return false;
 }
 
-/* Make room for n dwords, submitting what is queued if needed. */
-static bool
-ib_reserve(struct amdgpu_ctx *context, uint32_t n)
+static void
+bo_use(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer)
 {
-	if (context->ib_cdw + n > IB_DWORDS) {
+	/* ib_reserve() makes room before calling us. */
+	if (!bo_queued(context, buffer))
+		context->bos[context->nbos++] = buffer;
+}
+
+/*
+ * Make room for n dwords and register the buffers the packet references.
+ * A flush drops the whole queue, the buffer list included, and the packet
+ * that follows would be submitted without its buffers: so the buffers are
+ * registered only after any flush made here.  dst is always referenced,
+ * src is optional (fills pass NULL); with two free slots kept in IB_BOS
+ * both fit after the flush without asking again.
+ */
+static bool
+ib_reserve(struct amdgpu_ctx *context, uint32_t n,
+           struct amdgpu_buffer *dst, struct amdgpu_buffer *src)
+{
+	if (context->broken)
+		return false;
+	if (context->ib_cdw + n > IB_DWORDS || context->nbos + 2 > IB_BOS) {
 		if (!context_flush(context))
 			return false;
 	}
-	return context->ib_cdw + n <= IB_DWORDS;
+	if (context->ib_cdw + n > IB_DWORDS)
+		return false;
+	bo_use(context, dst);
+	if (src)
+		bo_use(context, src);
+	return true;
 }
 
 /* SDMA_PKT_CONSTANT_FILL: 5 dwords, count = bytes - 1 (multiple of 4),
  * split at the 22-bit count limit. */
 static bool
-emit_fill(struct amdgpu_ctx *context, uint64_t dst, uint32_t bytes,
-          uint32_t color)
+emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
+          uint64_t dst, uint32_t bytes, uint32_t color)
 {
 	uint32_t *p;
 
 	while (bytes) {
 		uint32_t n = bytes > FILL_MAX ? FILL_MAX : bytes;
 
-		if (!ib_reserve(context, 5))
+		if (!ib_reserve(context, 5, buffer, NULL))
 			return false;
 		p = context->ib + context->ib_cdw;
 		p[0] = SDMA_CONST_FILL_DW;
@@ -592,7 +613,9 @@ emit_fill(struct amdgpu_ctx *context, uint64_t dst, uint32_t bytes,
  */
 static bool
 emit_rect(struct amdgpu_ctx *context,
+          struct amdgpu_buffer *src_buffer,
           uint64_t src, uint32_t src_pitch, uint32_t src_height,
+          struct amdgpu_buffer *dst_buffer,
           uint64_t dst, uint32_t dst_pitch, uint32_t dst_height,
           uint32_t width, uint32_t height)
 {
@@ -618,7 +641,8 @@ emit_rect(struct amdgpu_ctx *context,
 			uint64_t d = dst + (uint64_t)by * dst_pitch +
 			             (uint64_t)bx * 4;
 
-			if (!ib_reserve(context, 13))
+			if (!ib_reserve(context, 13, dst_buffer,
+			                src_buffer))
 				return false;
 			p = context->ib + context->ib_cdw;
 			p[0] = SDMA_COPY_SUBWIN;
@@ -842,25 +866,22 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 		cpu_fill(dst, color, x, y, width, height);
 		return;
 	}
-	bo_use(context, dst);
-	if (!context->broken) {
+	{
 		uint64_t base = dst->va + dst->offset;
 
 		if (x == 0 && width * 4 == pitch) {
 			/* Whole rows: one contiguous fill. */
-			ok = emit_fill(context,
+			ok = emit_fill(context, dst,
 			               base + (uint64_t)y * pitch,
 			               pitch * height, color);
 		} else {
 			for (row = 0; row < height && ok; ++row)
-				ok = emit_fill(context,
+				ok = emit_fill(context, dst,
 				               base +
 				               (uint64_t)(y + row) * pitch +
 				               (size_t)x * 4,
 				               width * 4, color);
 		}
-	} else {
-		ok = false;
 	}
 	if (!ok)
 		cpu_fill(dst, color, x, y, width, height);
@@ -899,17 +920,14 @@ renderer_copy_rectangle(struct wld_renderer *base, struct buffer *src_base,
 		}
 	}
 
-	if (!context->broken) {
-		bo_use(context, src);
-		bo_use(context, dst);
-	}
 	src_pitch = src->base.base.pitch;
 	dst_pitch = dst->base.base.pitch;
 	ok = !context->broken &&
-	     emit_rect(context,
+	     emit_rect(context, src,
 	               src->va + src->offset +
 	               (uint64_t)src_y * src_pitch + (uint64_t)src_x * 4,
 	               src_pitch, src->base.base.height,
+	               dst,
 	               dst->va + dst->offset +
 	               (uint64_t)dst_y * dst_pitch + (uint64_t)dst_x * 4,
 	               dst_pitch, dst->base.base.height,
@@ -1026,10 +1044,13 @@ buffer_destroy(struct buffer *base)
 {
 	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
 
+	/* Queued packets may still reference this buffer: let the batch
+	 * finish before the BO and its VA mapping go away. */
+	if (!buffer->context->broken && bo_queued(buffer->context, buffer))
+		context_flush(buffer->context);
+
 	if (base->base.map)
 		amdgpu_bo_cpu_unmap(buffer->bo);
-	if (buffer->gem_handle)
-		drmCloseBufferHandle(buffer->context->fd, buffer->gem_handle);
 	free_bo(buffer->bo, buffer->va_handle, buffer->size, buffer->va);
 	free(buffer);
 }

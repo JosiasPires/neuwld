@@ -19,6 +19,17 @@
 #define W 60
 #define H 20
 
+/* Tall buffers for the IB-reload test: 5 dwords a row for a partial fill
+ * and 13 for a copy, so 3300 rows pass the 16384-dword indirect buffer. */
+#define BW 64
+#define BH 3300
+
+/* The batch holds at most 64 buffers (IB_BOS): this many dst buffers plus
+ * the source force several flushes inside one loop. */
+#define SW 16
+#define SH 4
+#define MANY 68
+
 static uint32_t
 pixel(uint32_t x, uint32_t y)
 {
@@ -71,18 +82,64 @@ paint_cpu(struct wld_buffer *buffer, uint32_t color)
 	return true;
 }
 
+static bool
+paint_pattern(struct wld_buffer *buffer)
+{
+	uint32_t x, y;
+
+	if (!wld_map(buffer))
+		return false;
+	for (y = 0; y < buffer->height; ++y) {
+		uint32_t *row = (uint32_t *)
+		    ((uint8_t *)buffer->map + (size_t)y * buffer->pitch);
+		for (x = 0; x < buffer->width; ++x)
+			row[x] = pixel(x, y);
+	}
+	wld_unmap(buffer);
+	return true;
+}
+
+static bool
+check_pattern(struct wld_buffer *buffer)
+{
+	uint32_t x, y;
+	bool ok = true;
+
+	if (!wld_map(buffer))
+		return false;
+	for (y = 0; y < buffer->height && ok; ++y) {
+		const uint32_t *row = (const uint32_t *)
+		    ((const uint8_t *)buffer->map + (size_t)y * buffer->pitch);
+		for (x = 0; x < buffer->width; ++x)
+			if (row[x] != pixel(x, y)) {
+				printf("pattern %ux%u: at %u,%u got %08x "
+				       "want %08x\n", buffer->width,
+				       buffer->height, x, y, row[x],
+				       pixel(x, y));
+				ok = false;
+				break;
+			}
+	}
+	wld_unmap(buffer);
+	return ok;
+}
+
 int
 main(void)
 {
 	struct wld_context *context;
 	struct wld_renderer *renderer;
 	struct wld_buffer *a, *b, *c;
+	struct wld_buffer *big_src = NULL, *big_dst = NULL, *src_small = NULL;
+	struct wld_buffer *many[MANY] = { 0 };
 	uint32_t exp[W * H], tmp[W * H];
 	pixman_region32_t region;
-	unsigned pass = 0, fail = 0;
+	unsigned pass = 0, fail = 0, i;
 	uint32_t x, y;
+	bool ok;
 	int fd, ret = 1;
 
+	setvbuf(stdout, NULL, _IONBF, 0);
 	fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
 	if (fd < 0) {
 		printf("skip: %s\n", strerror(errno));
@@ -219,10 +276,163 @@ main(void)
 	else
 		++fail;
 
+	/* 9. more than 16384 dwords queued inside ONE call: a partial-row
+	 * fill (5 dwords per row) and a copy (13 per row) over 3300 rows
+	 * make ib_reserve() flush in the middle of the call, and the
+	 * packets that follow must still be submitted with their buffers. */
+	big_src = wld_create_buffer(context, BW, BH, WLD_FORMAT_ARGB8888,
+	                            WLD_FLAG_MAP);
+	big_dst = wld_create_buffer(context, BW, BH, WLD_FORMAT_ARGB8888,
+	                            WLD_FLAG_MAP);
+	if (!big_src || !big_dst) {
+		printf("creating the tall buffers failed\n");
+		++fail;
+	} else {
+		wld_set_target_buffer(renderer, big_dst);
+		wld_fill_rectangle(renderer, 0xff000000, 0, 0, BW, BH);
+		wld_fill_rectangle(renderer, 0xff00ff00, 8, 0, 16, BH);
+		ok = false;
+		if (wld_map(big_dst)) {
+			ok = true;
+			for (y = 0; y < BH && ok; ++y) {
+				const uint32_t *row = (const uint32_t *)
+				    ((const uint8_t *)big_dst->map +
+				     (size_t)y * big_dst->pitch);
+				ok = row[0] == 0xff000000 &&
+				     row[7] == 0xff000000 &&
+				     row[8] == 0xff00ff00 &&
+				     row[23] == 0xff00ff00 &&
+				     row[24] == 0xff000000 &&
+				     row[63] == 0xff000000;
+				if (!ok)
+					printf("ib_reload_fill: row %u\n", y);
+			}
+			wld_unmap(big_dst);
+		}
+		if (ok)
+			++pass;
+		else {
+			printf("ib_reload_fill failed\n");
+			++fail;
+		}
+
+		if (!paint_pattern(big_src)) {
+			printf("painting the tall source failed\n");
+			++fail;
+		} else {
+			wld_set_target_buffer(renderer, big_dst);
+			wld_copy_rectangle(renderer, big_src, 0, 0, 0, 0,
+			                   BW, BH);
+			ok = false;
+			if (wld_map(big_dst)) {
+				ok = true;
+				for (y = 0; y < BH && ok; ++y) {
+					const uint32_t *row = (const uint32_t *)
+					    ((const uint8_t *)big_dst->map +
+					     (size_t)y * big_dst->pitch);
+					ok = row[0] == pixel(0, y) &&
+					     row[31] == pixel(31, y) &&
+					     row[63] == pixel(63, y);
+					if (!ok)
+						printf("ib_reload_copy: row %u\n",
+						       y);
+				}
+				wld_unmap(big_dst);
+			}
+			if (ok)
+				++pass;
+			else {
+				printf("ib_reload_copy failed\n");
+				++fail;
+			}
+		}
+	}
+
+	/* 10. more than 64 buffers in the queue: the source plus 68
+	 * destinations, copied without an intermediate flush. */
+	src_small = wld_create_buffer(context, SW, SH, WLD_FORMAT_ARGB8888,
+	                              WLD_FLAG_MAP);
+	if (!src_small || !paint_pattern(src_small)) {
+		printf("creating the small source failed\n");
+		++fail;
+	} else {
+		unsigned n = 0;
+
+		for (i = 0; i < MANY; ++i) {
+			many[i] = wld_create_buffer(context, SW, SH,
+			                            WLD_FORMAT_ARGB8888,
+			                            WLD_FLAG_MAP);
+			if (!many[i])
+				break;
+			wld_set_target_buffer(renderer, many[i]);
+			wld_copy_rectangle(renderer, src_small, 0, 0, 0, 0,
+			                   SW, SH);
+			++n;
+		}
+		ok = n == MANY;
+		if (!ok)
+			printf("many_buffers: created only %u\n", n);
+		for (i = 0; i < n && ok; ++i)
+			ok = check_pattern(many[i]);
+		if (ok)
+			++pass;
+		else {
+			printf("many_buffers (%u dst) failed at %u\n", n, i);
+			++fail;
+		}
+	}
+
+	/* 11. destroying buffers whose packets are still queued: first a
+	 * pending target, then a pending source; the queue must keep
+	 * working and the later copy must land in the target. */
+	{
+		struct wld_buffer *e, *d;
+
+		e = wld_create_buffer(context, W, H, WLD_FORMAT_ARGB8888,
+		                      WLD_FLAG_MAP);
+		d = wld_create_buffer(context, W, H, WLD_FORMAT_ARGB8888,
+		                      WLD_FLAG_MAP);
+		if (!e || !d) {
+			printf("creating the destroy-test buffers failed\n");
+			++fail;
+			if (e) wld_buffer_unreference(e);
+			if (d) wld_buffer_unreference(d);
+		} else {
+			wld_set_target_buffer(renderer, e);
+			wld_fill_rectangle(renderer, 0xff224466, 0, 0, W, H);
+			wld_set_target_buffer(renderer, d);
+			wld_copy_rectangle(renderer, e, 0, 0, 0, 0, 16, 8);
+			wld_buffer_unreference(d); /* pending target (and e's
+			                              fill is pending too) */
+			wld_set_target_buffer(renderer, a);
+			wld_copy_rectangle(renderer, e, 0, 0, 0, 0, 12, 6);
+			wld_buffer_unreference(e); /* pending source */
+			ok = false;
+			if (wld_map(a)) {
+				const uint32_t *row = (const uint32_t *)a->map;
+
+				ok = row[0] == 0xff224466 &&
+				     row[11] == 0xff224466;
+				wld_unmap(a);
+			}
+			if (ok)
+				++pass;
+			else {
+				printf("destroy_pending failed\n");
+				++fail;
+			}
+		}
+	}
+
 	printf("%u passed, %u failed\n", pass, fail);
 	ret = fail ? 1 : 0;
 
 out:
+	if (big_dst) wld_buffer_unreference(big_dst);
+	if (big_src) wld_buffer_unreference(big_src);
+	if (src_small) wld_buffer_unreference(src_small);
+	for (i = 0; i < MANY; ++i)
+		if (many[i]) wld_buffer_unreference(many[i]);
 	wld_destroy_renderer(renderer);
 	if (c) wld_buffer_unreference(c);
 	if (b) wld_buffer_unreference(b);
