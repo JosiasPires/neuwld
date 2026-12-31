@@ -240,6 +240,15 @@ if drm.found()
       implicit_include_directories: false,
       override_options: ['b_ndebug=false'],
     )
+
+    # Isolated blend_scaled benchmark (upscale/downscale, compute vs pixman).
+    scaled_bench = executable('scaled_bench', 'test/scaled-bench.c',
+      link_with: libwld_lib,
+      dependencies: requires + requires_private,
+      c_args: ['-D_POSIX_C_SOURCE=200809L'],
+      implicit_include_directories: false,
+      override_options: ['b_ndebug=false'],
+    )
   endif
 endif
 

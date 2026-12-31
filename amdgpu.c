@@ -180,10 +180,11 @@
 /* One blend dispatch plus its CS_PARTIAL_FLUSH is 59 dwords; reserve 64
  * (the IB is padded to 8 dwords on submission). */
 #define COMPUTE_DISPATCH_DWORDS 64
-/* Small areas may stay on the CPU; the threshold is defined by Phase 5
- * measurements (0 = every area goes to the GPU when enabled). */
-#define COMPUTE_MIN_PIXELS 0u
-static const uint32_t compute_min_pixels = COMPUTE_MIN_PIXELS;
+/* Small areas may stay on the CPU; the thresholds are defined by the Phase 5
+ * measurements (env overrides WLD_AMDGPU_MIN_PIXELS and
+ * WLD_AMDGPU_SCALED_MIN_PIXELS accept pixels or WxH for development). */
+#define COMPUTE_REGION_MIN_PIXELS 0u
+#define COMPUTE_SCALED_MIN_PIXELS 0u
 
 struct amdgpu_buffer;
 
@@ -228,6 +229,8 @@ struct amdgpu_ctx {
 	/* GFX9 compute blend. */
 	bool compute_supported;
 	bool compute_enabled;
+	uint64_t compute_min_pixels;
+	uint64_t compute_scaled_min_pixels;
 	amdgpu_bo_handle shader_bo;
 	amdgpu_va_handle shader_va_handle;
 	uint64_t shader_va;
@@ -256,6 +259,8 @@ struct amdgpu_ctx {
 		uint64_t blend_pixels;
 		unsigned scaled_calls, scaled_gpu, scaled_cpu;
 		uint64_t scaled_pixels;
+		unsigned blend_switches, scaled_switches;
+		uint64_t switch_wait_ns;
 	} stats;
 	unsigned flush_origin;
 	/* Syncobj the kernel attaches the job fence to (SYNCOBJ_OUT chunk);
@@ -436,6 +441,27 @@ ib_slot_fini(struct amdgpu_ib *slot)
 	memset(slot, 0, sizeof(*slot));
 }
 
+static uint64_t
+parse_min_pixels(const char *name, uint64_t def)
+{
+	const char *v = getenv(name);
+	char *end;
+	unsigned long long a, b;
+
+	if (!v || !*v)
+		return def;
+	a = strtoull(v, &end, 0);
+	if (end == v)
+		return def;
+	if (*end == 'x' || *end == 'X') {
+		b = strtoull(end + 1, NULL, 0);
+		if (a && b && a <= UINT64_MAX / b)
+			return a * b;
+		return def;
+	}
+	return a;
+}
+
 /* Optional GFX9 compute blend: enabled only with WLD_AMDGPU_COMPUTE=1 on a
  * supported GPU (GFX9 Renoir/gfx90c with a compute ring).  Any failure here
  * leaves compute_enabled false, so blend calls take the pixman path. */
@@ -447,6 +473,10 @@ compute_setup(struct amdgpu_ctx *context)
 	int ret;
 
 	context->compute_enabled = false;
+	context->compute_min_pixels = parse_min_pixels(
+	    "WLD_AMDGPU_MIN_PIXELS", COMPUTE_REGION_MIN_PIXELS);
+	context->compute_scaled_min_pixels = parse_min_pixels(
+	    "WLD_AMDGPU_SCALED_MIN_PIXELS", COMPUTE_SCALED_MIN_PIXELS);
 	if (!context->compute_supported)
 		return;
 	if (!env || strcmp(env, "1") != 0)
@@ -888,6 +918,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        "| sdma/compute_submits=%u/%u compute_dispatches=%u "
 		        "blend_calls=%u gpu=%u cpu=%u blend_mpx=%.2f "
 		        "scaled_calls=%u scaled_gpu=%u scaled_cpu=%u scaled_mpx=%.2f "
+		        "blend_switches=%u scaled_switches=%u switch_wait_ms=%.1f "
 		        "| internal/rend/export/map: "
 		        "submits=%u/%u/%u/%u calls=%u/%u/%u/%u "
 		        "wait_ms=%.1f/%.1f/%.1f/%.1f\n",
@@ -908,6 +939,9 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        context->stats.scaled_gpu,
 		        context->stats.scaled_cpu,
 		        context->stats.scaled_pixels / 1e6,
+		        context->stats.blend_switches,
+		        context->stats.scaled_switches,
+		        context->stats.switch_wait_ns / 1e6,
 		        context->stats.submits[0], context->stats.submits[1],
 		        context->stats.submits[2], context->stats.submits[3],
 		        context->stats.calls[0], context->stats.calls[1],
@@ -1774,7 +1808,7 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 	for (i = 0; i < nrects; ++i)
 		pixels += (uint64_t)(rects[i].x2 - rects[i].x1) *
 		          (uint64_t)(rects[i].y2 - rects[i].y1);
-	if (pixels < compute_min_pixels || nrects == 0) {
+	if (pixels < context->compute_min_pixels || nrects == 0) {
 		pixman_region32_fini(&clip);
 		goto cpu;
 	}
@@ -1841,11 +1875,21 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 
 cpu:
 	context->stats.blend_cpu++;
-	/* If a submission failed, make sure whatever did reach the GPU is
-	 * done before pixman touches the same shadow memory. */
-	if (context->broken && context->submitted)
-		context_wait(context);
-	wld_blend_region_cpu(base, &src_base->base, dst_x, dst_y, region);
+	{
+		bool pending = context->ib_cdw > 0 || context->submitted;
+		uint64_t w0 = context->stats.wait_ns[3];
+
+		/* If a submission failed, make sure whatever did reach the GPU is
+		 * done before pixman touches the same shadow memory. */
+		if (context->broken && context->submitted)
+			context_wait(context);
+		wld_blend_region_cpu(base, &src_base->base, dst_x, dst_y, region);
+		if (pending) {
+			context->stats.blend_switches++;
+			context->stats.switch_wait_ns +=
+			    context->stats.wait_ns[3] - w0;
+		}
+	}
 }
 
 
@@ -1929,7 +1973,7 @@ renderer_blend_scaled(struct wld_renderer *base, struct buffer *src_base,
 			overflow = true;
 		pixels += (uint64_t)w * (uint64_t)h;
 	}
-	if (overflow || pixels < compute_min_pixels ||
+	if (overflow || pixels < context->compute_scaled_min_pixels ||
 	    (uint64_t)nrects * COMPUTE_DISPATCH_DWORDS > IB_DWORDS) {
 		pixman_region32_fini(&clip);
 		goto cpu;
@@ -1991,9 +2035,19 @@ renderer_blend_scaled(struct wld_renderer *base, struct buffer *src_base,
 
 cpu:
 	context->stats.scaled_cpu++;
-	if (context->broken && context->submitted)
-		context_wait(context);
-	wld_blend_scaled_cpu(base, &src_base->base, dst_rect, src_rect);
+	{
+		bool pending = context->ib_cdw > 0 || context->submitted;
+		uint64_t w0 = context->stats.wait_ns[3];
+
+		if (context->broken && context->submitted)
+			context_wait(context);
+		wld_blend_scaled_cpu(base, &src_base->base, dst_rect, src_rect);
+		if (pending) {
+			context->stats.scaled_switches++;
+			context->stats.switch_wait_ns +=
+			    context->stats.wait_ns[3] - w0;
+		}
+	}
 }
 
 /**** Renderer ****/
