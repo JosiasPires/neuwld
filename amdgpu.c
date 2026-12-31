@@ -164,6 +164,7 @@ va_alloc(struct amdgpu_ctx *context, size_t size, uint64_t alignment,
 
 static bool
 alloc_bo(struct amdgpu_ctx *context, size_t size, uint64_t alignment,
+         uint32_t domains, uint64_t flags,
          amdgpu_bo_handle *bo, amdgpu_va_handle *va_handle, uint64_t *addr)
 {
 	struct amdgpu_bo_alloc_request request = { 0 };
@@ -174,13 +175,13 @@ alloc_bo(struct amdgpu_ctx *context, size_t size, uint64_t alignment,
 	if (!va_alloc(context, rounded, alignment, &va, va_handle))
 		return false;
 
-	/* GTT without AMDGPU_GEM_CREATE_CPU_GTT_USWC: the CPU mapping is
-	 * cached, so the CPU render paths (blend, text, map) are fast and
-	 * GPU writes are coherent on x86. */
+	/* Plain GTT (flags 0, no CPU_GTT_USWC) gives a cached CPU mapping,
+	 * which the CPU render paths (blend, text, map) want.  Scanout
+	 * buffers pass the placement KMS scans out of instead. */
 	request.alloc_size = rounded;
 	request.phys_alignment = alignment;
-	request.preferred_heap = AMDGPU_GEM_DOMAIN_GTT;
-	request.flags = 0;
+	request.preferred_heap = domains;
+	request.flags = flags;
 	ret = amdgpu_bo_alloc(context->dev, &request, bo);
 	if (ret) {
 		report("amdgpu_bo_alloc", ret);
@@ -331,6 +332,7 @@ driver_create_context(int drm_fd)
 	}
 
 	if (!alloc_bo(context, IB_DWORDS * sizeof(uint32_t), 4096,
+	              AMDGPU_GEM_DOMAIN_GTT, 0,
 	              &context->ib_bo, &context->ib_va_handle,
 	              &context->ib_va))
 		goto error;
@@ -382,9 +384,9 @@ context_create_buffer(struct wld_context *base,
 {
 	struct amdgpu_ctx *context = amdgpu_ctx(base);
 	struct amdgpu_buffer *buffer;
-	uint32_t pitch;
+	uint32_t pitch, domains;
+	uint64_t bo_flags;
 
-	(void)flags;
 	if (!buffer_dimensions_valid(width, height, format))
 		return NULL;
 
@@ -398,10 +400,33 @@ context_create_buffer(struct wld_context *base,
 	if (!(buffer = calloc(1, sizeof *buffer)))
 		return NULL;
 
+	/*
+	 * Scanout buffers have to sit where KMS can display them without
+	 * moving them: amdgpu_display_supported_domains() allows VRAM, and
+	 * GTT only with AMDGPU_GEM_CREATE_CPU_GTT_USWC.  Everything else
+	 * stays in cached GTT.  WLD_AMDGPU_SCANOUT picks the scanout
+	 * placement under test ("vram": VRAM + CPU_ACCESS_REQUIRED; "uswc":
+	 * GTT + CPU_GTT_USWC); the default is plain cached GTT.
+	 */
+	domains = AMDGPU_GEM_DOMAIN_GTT;
+	bo_flags = 0;
+	if (flags & WLD_DRM_FLAG_SCANOUT) {
+		const char *mode = getenv("WLD_AMDGPU_SCANOUT");
+
+		if (mode && strcmp(mode, "vram") == 0) {
+			domains = AMDGPU_GEM_DOMAIN_VRAM;
+			bo_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
+		} else if (mode && strcmp(mode, "uswc") == 0) {
+			domains = AMDGPU_GEM_DOMAIN_GTT;
+			bo_flags = AMDGPU_GEM_CREATE_CPU_GTT_USWC;
+		}
+	}
+
 	buffer_initialize(&buffer->base, &wld_buffer_impl,
 	                  width, height, format, pitch);
 	buffer->context = context;
 	if (!alloc_bo(context, (size_t)pitch * height, 4096,
+	              domains, bo_flags,
 	              &buffer->bo, &buffer->va_handle, &buffer->va)) {
 		free(buffer);
 		return NULL;

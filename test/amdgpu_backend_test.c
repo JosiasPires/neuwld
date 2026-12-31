@@ -424,6 +424,59 @@ main(void)
 		}
 	}
 
+	/* 12. scanout placement: WLD_DRM_FLAG_SCANOUT honours
+	 * WLD_AMDGPU_SCANOUT (NULL/default: plain GTT; "vram": VRAM +
+	 * CPU_ACCESS_REQUIRED; "uswc": GTT + CPU_GTT_USWC). Each must still
+	 * fill through the engine and map on the CPU. */
+	{
+		static const char *const modes[] = { NULL, "vram", "uswc" };
+		unsigned m;
+
+		ok = true;
+		for (m = 0; m < 3 && ok; ++m) {
+			struct wld_buffer *s;
+			uint32_t expc = 0xff000000u | (m * 0x101010u);
+			const char *name = modes[m] ? modes[m] : "default";
+
+			if (modes[m])
+				setenv("WLD_AMDGPU_SCANOUT", modes[m], 1);
+			else
+				unsetenv("WLD_AMDGPU_SCANOUT");
+			s = wld_create_buffer(context, 64, 64,
+			                      WLD_FORMAT_XRGB8888,
+			                      WLD_DRM_FLAG_SCANOUT);
+			if (!s) {
+				printf("scanout %s: create failed\n", name);
+				ok = false;
+				break;
+			}
+			wld_set_target_buffer(renderer, s);
+			wld_fill_rectangle(renderer, expc, 0, 0, 64, 64);
+			wld_flush(renderer);
+			if (wld_map(s)) {
+				const uint32_t *row = (const uint32_t *)s->map;
+
+				if (row[0] != expc || row[63] != expc) {
+					printf("scanout %s: got %08x\n", name,
+					       row[0]);
+					ok = false;
+				}
+				wld_unmap(s);
+			} else {
+				printf("scanout %s: map failed\n", name);
+				ok = false;
+			}
+			wld_buffer_unreference(s);
+		}
+		unsetenv("WLD_AMDGPU_SCANOUT");
+		if (ok)
+			++pass;
+		else {
+			printf("scanout_placement failed\n");
+			++fail;
+		}
+	}
+
 	printf("%u passed, %u failed\n", pass, fail);
 	ret = fail ? 1 : 0;
 
