@@ -88,6 +88,32 @@ pitches, odd sizes (1x1, 63x17, 65x3, 127x2), rectangular and two-rectangle
 clip regions, a draw rect partially off-screen, alpha 0/0x80/0xff and
 all-bytes-random inputs.
 
+
+### Cache policy (Phase 3)
+
+Every `global_load_dword` / `global_store_dword` in `blend_region.comp.s`
+carries `glc slc`.  Origin: Vega 7nm ISA section 8.1.10 ("GLC Bit
+Explained") and the GLOBAL instruction field table (SLC bit 17: "System
+level coherent: bypass L2 cache"; GLC bit 16: loads miss L1, stores are
+write-through).  Loads miss L1 and L2, stores write through L1 and miss L2,
+so the compute blend is coherent with CPU writes into the cached GTT shadow
+and with SDMA fills/copies on the same memory without explicit cache
+flushes.  `test/blend-test.c` was rerun after adding the modifiers with the
+same zero-difference result.
+
+### Backend integration (Phase 3)
+
+`amdgpu.c` embeds `blend_region.bin.h` and, when the GPU is GFX9
+Renoir/gfx90c (family RV, external rev 0x91, compute ring 9.0) and
+`WLD_AMDGPU_COMPUTE=1`, queues one DISPATCH_DIRECT per clip rectangle on the
+compute ring.  SDMA and compute batches are kept in program order: switching
+engines submits the open IB, each submission carries
+`AMDGPU_CHUNK_ID_DEPENDENCIES` for the previous one, and every BO used
+(source, destination, shadow, shader and IB) is in the BO list.  The
+shader stays off unless explicitly enabled until Phase 5; any unsupported
+format, disabled/broken engine, timeout or small area takes
+`wld_blend_region_cpu()` (pixman).
+
 ## Instruction and ABI provenance
 
 * `v_and_b32_e32`, `v_lshl_add_u32`, `v_lshlrev_b32_e32`, `v_mov_b32_e32`,

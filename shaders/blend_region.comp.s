@@ -27,6 +27,12 @@
 ;
 ; Instruction provenance: Vega 7nm ISA chapters 12/13 (VALU, GLOBAL, SOPP);
 ; encodings from LLVM 23.1.7 llvm-mc -mcpu=gfx90c.  See shaders/README.md.
+;
+; Cache policy: every global load/store carries GLC=1 and SLC=1 (Vega 7nm
+; ISA 8.1.10 GLC table, Table 20 fields): loads miss L1 and L2, stores are
+; write-through L1 and miss L2, so compute is coherent with CPU writes to
+; the cached GTT shadow and with SDMA reads/writes of the same memory
+; without an explicit cache flush.
 	.text
 	.amdgcn_target "amdgcn-amd-amdhsa-unknown-gfx90c"
 
@@ -45,8 +51,8 @@
 	v_mul_lo_u32 v5, v3, s5
 	v_add_u32_e32 v5, v5, v2
 
-	global_load_dword v6, v5, s[2:3]     ; src pixel
-	global_load_dword v7, v4, s[0:1]     ; dst pixel
+	global_load_dword v6, v5, s[2:3] glc slc ; src pixel
+	global_load_dword v7, v4, s[0:1] glc slc ; dst pixel
 	s_waitcnt vmcnt(0)
 
 	s_bitcmp1_b32 s7, 0                  ; source is XRGB?
@@ -100,7 +106,7 @@
 
 	v_lshlrev_b32_e32 v11, 8, v11
 	v_or_b32_e32 v16, v9, v11
-	global_store_dword v4, v16, s[0:1]
+	global_store_dword v4, v16, s[0:1] glc slc
 	s_waitcnt vmcnt(0)
 	s_endpgm
 
@@ -108,11 +114,11 @@
 	s_bitcmp1_b32 s7, 1                  ; destination is XRGB?
 	s_cbranch_scc1 .Lcopy_raw
 	v_or_b32_e32 v16, 0xff000000, v6
-	global_store_dword v4, v16, s[0:1]
+	global_store_dword v4, v16, s[0:1] glc slc
 	s_waitcnt vmcnt(0)
 	s_endpgm
 
 .Lcopy_raw:
-	global_store_dword v4, v6, s[0:1]
+	global_store_dword v4, v6, s[0:1] glc slc
 	s_waitcnt vmcnt(0)
 	s_endpgm
