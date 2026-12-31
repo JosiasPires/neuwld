@@ -180,11 +180,15 @@
 /* One blend dispatch plus its CS_PARTIAL_FLUSH is 59 dwords; reserve 64
  * (the IB is padded to 8 dwords on submission). */
 #define COMPUTE_DISPATCH_DWORDS 64
-/* Small areas may stay on the CPU; the thresholds are defined by the Phase 5
- * measurements (env overrides WLD_AMDGPU_MIN_PIXELS and
- * WLD_AMDGPU_SCALED_MIN_PIXELS accept pixels or WxH for development). */
-#define COMPUTE_REGION_MIN_PIXELS 0u
-#define COMPUTE_SCALED_MIN_PIXELS 0u
+/* Small areas stay on the CPU.  Phase 5 measurements (isolated benchmarks
+ * plus foot/typing/overview scenes) set both thresholds to 128x128: larger
+ * areas win on the compute ring, while routing small scaled/region calls to
+ * the CPU avoids both the per-dispatch overhead and the forced GPU/CPU
+ * synchronizations seen with 256x256/512x512 thresholds.  Env overrides
+ * WLD_AMDGPU_MIN_PIXELS and WLD_AMDGPU_SCALED_MIN_PIXELS accept pixels or
+ * WxH for development. */
+#define COMPUTE_REGION_MIN_PIXELS 16384u
+#define COMPUTE_SCALED_MIN_PIXELS 16384u
 
 struct amdgpu_buffer;
 
