@@ -222,6 +222,15 @@ if drm.found()
       override_options: ['b_ndebug=false'],
     )
     test('amdgpu_compute_blend', compute_blend_test, timeout: 120)
+
+    # Isolated blend_region benchmark (compute vs pixman); manual tool.
+    blend_bench = executable('blend_bench', 'test/blend-bench.c',
+      link_with: libwld_lib,
+      dependencies: requires + requires_private,
+      c_args: ['-D_POSIX_C_SOURCE=200809L'],
+      implicit_include_directories: false,
+      override_options: ['b_ndebug=false'],
+    )
   endif
 endif
 
