@@ -526,35 +526,24 @@ gpu_trace_emit_ts(struct amdgpu_ctx *context, bool compute, uint64_t addr)
 
 	if (!context->trace_enabled)
 		return true;
-	if (context->ib_cdw + (compute ? 12u : 3u) > IB_DWORDS)
+	if (context->ib_cdw + (compute ? 8u : 3u) > IB_DWORDS)
 		return false;
 	p = context->ib + context->ib_cdw;
 	if (compute) {
-		/* GFX9: a ZPASS_DONE (EVENT_TYPE=0x15, index 1) must
-		 * immediately precede every timestamp event or the GPU hangs
-		 * (radeonsi/gfx9 fix, 2017-08; vega10_enum.h ZPASS_DONE).
-		 * It writes occlusion data to the scratch area at the end of
-		 * the trace BO.  PKT3_EVENT_WRITE count 2 = header + 3 DW. */
-		uint64_t scratch = context->trace_va +
-		                   (uint64_t)GPU_TRACE_ENTRIES * 16;
-
-		p[0] = (3u << 30) | (0x46u << 8) | 2u;
-		p[1] = 0x15u | (1u << 8);
-		p[2] = (uint32_t)scratch;
-		p[3] = (uint32_t)(scratch >> 32);
-		p += 4;
-		/* PKT3_RELEASE_MEM, 8 DW: BOTTOM_OF_PIPE_TS, EOP index 5,
-		 * DATA_SEL=3 (64-bit GPU clock counter), INT_SEL=0, DST_SEL=MC.
-		 * Macros: soc15d.h PACKET3_RELEASE_MEM / EVENT_TYPE /
-		 * EVENT_INDEX / DATA_SEL; vega10_enum.h
-		 * BOTTOM_OF_PIPE_TS=0x28. */
+		/* MEC compute ring (AMD_IP_COMPUTE): no ZPASS_DONE needed; it
+		 * is a gfx-queue workaround only.  PKT3_RELEASE_MEM, 8 DW:
+		 * BOTTOM_OF_PIPE_TS index 5, DST_SEL=MEM(0), INT_SEL=3
+		 * (send data after write confirm), DATA_SEL=3 (64-bit GPU
+		 * clock counter).  Matches Mesa ac_emit_cp_release_mem for MEC:
+		 * soc15d.h PACKET3_RELEASE_MEM/EVENT_TYPE/EVENT_INDEX/
+		 * DATA_SEL; vega10_enum.h BOTTOM_OF_PIPE_TS=0x28. */
 		p[0] = (3u << 30) | (0x49u << 8) | 6u;
 		p[1] = 0x28u | (5u << 8);
-		p[2] = 3u << 29;
+		p[2] = (3u << 29) | (3u << 24);
 		p[3] = (uint32_t)addr;
 		p[4] = (uint32_t)(addr >> 32);
 		p[5] = p[6] = p[7] = 0;
-		context->ib_cdw += 12;
+		context->ib_cdw += 8;
 	} else {
 		/* SDMA_OP_TIMESTAMP / SUBOP_GET_GLOBAL (13/2): writes the
 		 * current GPU timestamp to an 8-byte aligned address. */
