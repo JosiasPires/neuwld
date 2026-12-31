@@ -477,6 +477,149 @@ main(void)
 		}
 	}
 
+	/* 13. shadow composition: with WLD_AMDGPU_SCANOUT=uswc (and vram)
+	 * the scanout buffer renders into a cached GTT shadow and buffer_flush
+	 * copies the damage to the scanout BO.  After every wld_flush the
+	 * shadow and the real scanout memory (read through a PRIME import of
+	 * the same BO) must match pixel for pixel, mixing fill, copy and CPU
+	 * blend, with two alternating scanout buffers. */
+	{
+		static const char *const modes[] = { "uswc", "vram" };
+		const uint32_t tw = 32, th = 16;
+		unsigned m;
+
+		ok = true;
+		for (m = 0; m < 2 && ok; ++m) {
+			struct wld_buffer *s[2] = { 0 }, *real[2] = { 0 };
+			struct wld_buffer *pat = NULL;
+			const char *name = modes[m];
+			int f;
+
+			setenv("WLD_AMDGPU_SCANOUT", name, 1);
+			pat = wld_create_buffer(context, tw, th,
+			                        WLD_FORMAT_ARGB8888,
+			                        WLD_FLAG_MAP);
+			if (!pat || !wld_map(pat)) {
+				printf("shadow %s: pat failed\n", name);
+				ok = false;
+				break;
+			}
+			for (y = 0; y < th; ++y) {
+				uint32_t *row = (uint32_t *)
+				    ((uint8_t *)pat->map + (size_t)y * pat->pitch);
+				for (x = 0; x < tw; ++x)
+					row[x] = pixel(x, y);
+			}
+			wld_unmap(pat);
+
+			for (f = 0; f < 2 && ok; ++f) {
+				union wld_object object;
+				int pfd;
+
+				s[f] = wld_create_buffer(context, tw, th,
+				                         WLD_FORMAT_ARGB8888,
+				                         WLD_DRM_FLAG_SCANOUT);
+				if (!s[f] ||
+				    !wld_export(s[f], WLD_DRM_OBJECT_PRIME_FD,
+				                &object)) {
+					printf("shadow %s: create %d failed\n",
+					       name, f);
+					ok = false;
+					break;
+				}
+				pfd = object.i;
+				object.i = pfd;
+				real[f] = wld_import_buffer(context,
+				                            WLD_DRM_OBJECT_PRIME_FD,
+				                            object, tw, th,
+				                            WLD_FORMAT_ARGB8888,
+				                            s[f]->pitch);
+				close(pfd);
+				if (!real[f]) {
+					printf("shadow %s: import %d failed\n",
+					       name, f);
+					ok = false;
+				}
+			}
+			if (!ok) {
+				if (pat) wld_buffer_unreference(pat);
+				for (f = 0; f < 2; ++f) {
+					if (real[f]) wld_buffer_unreference(real[f]);
+					if (s[f]) wld_buffer_unreference(s[f]);
+				}
+				break;
+			}
+			if (!paint_cpu(c, 0x80800000u)) {
+				printf("shadow %s: paint c failed\n", name);
+				ok = false;
+			}
+			pixman_region32_init_rect(&region, 0, 0, 8, 4);
+			for (f = 0; f < 4 && ok; ++f) {
+				struct wld_buffer *t = s[f & 1];
+				struct wld_buffer *r = real[f & 1];
+				uint32_t bg = 0xff101010u + (uint32_t)f;
+				const uint8_t *sm, *rm;
+
+				wld_set_target_buffer(renderer, t);
+				wld_fill_rectangle(renderer, bg, 0, 0, tw, th);
+				wld_copy_rectangle(renderer, pat, 4, 1, 0, 0, 12, 6);
+				wld_blend_region(renderer, c, 12, 2, &region);
+				wld_flush(renderer);
+
+				if (!wld_map(t) || !wld_map(r)) {
+					printf("shadow %s f%d: map failed\n",
+					       name, f);
+					ok = false;
+					break;
+				}
+				sm = t->map;
+				rm = r->map;
+				for (y = 0; y < th && ok; ++y)
+					if (memcmp(sm + (size_t)y * t->pitch,
+					           rm + (size_t)y * r->pitch,
+					           tw * 4) != 0) {
+						printf("shadow %s f%d: row %u differs\n",
+						       name, f, y);
+						ok = false;
+					}
+				if (ok) {
+					/* mix really happened: bg intact in a
+					 * corner, copied pattern inside, blend
+					 * changed the pattern under it */
+					const uint32_t *p0 = (const uint32_t *)sm;
+					const uint32_t *p1 = (const uint32_t *)
+					    (sm + (size_t)1 * t->pitch);
+					const uint32_t *p3 = (const uint32_t *)
+					    (sm + (size_t)3 * t->pitch);
+					uint32_t cpx = p1[5], bpx = p3[13];
+
+					if (p0[0] != bg || cpx != pixel(1, 0) ||
+					    bpx == pixel(9, 2) ||
+					    bpx == bg) {
+						printf("shadow %s f%d: content %08x %08x %08x\n",
+						       name, f, p0[0], cpx, bpx);
+						ok = false;
+					}
+				}
+				wld_unmap(t);
+				wld_unmap(r);
+			}
+			pixman_region32_fini(&region);
+			for (f = 0; f < 2; ++f) {
+				wld_buffer_unreference(real[f]);
+				wld_buffer_unreference(s[f]);
+			}
+			wld_buffer_unreference(pat);
+		}
+		unsetenv("WLD_AMDGPU_SCANOUT");
+		if (ok)
+			++pass;
+		else {
+			printf("shadow_sync failed\n");
+			++fail;
+		}
+	}
+
 	printf("%u passed, %u failed\n", pass, fail);
 	ret = fail ? 1 : 0;
 

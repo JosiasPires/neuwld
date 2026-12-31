@@ -26,6 +26,23 @@
  *   drains dependent transfers
  * - aros-development-team/AROS#2138 amdgpu_2d.c: the same shape of driver
  *
+ * Ordering: packet order alone does not complete dependent transfers
+ * (ordering.md): SDMA transfers may overlap, so a transfer that reads what a
+ * pending transfer writes, writes what a pending transfer writes (WAW) or
+ * overwrites what a pending transfer still reads (WAR) gets a one-DWORD NOP
+ * in front of it, which drains the pending transfers (as PAL/Mesa do at
+ * transfer dependency boundaries).  The NOP also sits between the renderer's
+ * fills/copies and the shadow->scanout copy at flush time.
+ *
+ * Scanout buffers (WLD_DRM_FLAG_SCANOUT) are placed where KMS can display
+ * them without moving them every frame: GTT with CPU_GTT_USWC by default
+ * (WLD_AMDGPU_SCANOUT=vram for VRAM + CPU_ACCESS_REQUIRED, =gtt for the old
+ * cached placement).  Because those placements map write-combined on the
+ * CPU, such a buffer renders into a cached GTT shadow: every fill, copy,
+ * blend and map uses the shadow, buffer_damage()/fill/copy record the
+ * touched region, and buffer_flush() copies only that damage from the shadow
+ * to the scanout BO with SDMA (CPU memcpy when the engine is broken).
+ *
  * Buffers are linear GTT buffers.  Export answers HANDLE, PRIME_FD,
  * MODIFIER and LAYOUT (one plane); import takes a PRIME fd or a
  * wld_dmabuf_attributes with DRM_FORMAT_MOD_LINEAR, which is the only
@@ -97,6 +114,14 @@ struct amdgpu_ctx {
 	uint32_t ib_cdw;
 	struct amdgpu_buffer *bos[IB_BOS];
 	unsigned nbos;
+	/* Transfers queued since the last drain NOP (ordering.md): SDMA
+	 * transfers may overlap, so a new transfer that depends on one of
+	 * these needs a NOP first. */
+	struct {
+		uint64_t start, end;
+		bool write;
+	} pending[64];
+	unsigned npending;
 	/* Set when a submission failed or timed out: every later fill/copy
 	 * takes the CPU path instead. */
 	bool broken;
@@ -120,8 +145,17 @@ struct amdgpu_buffer {
 	uint32_t gem_handle;
 	uint32_t offset;
 	bool imported;
+	/* Cached GTT shadow of a scanout buffer (see the header comment). */
+	amdgpu_bo_handle shadow_bo;
+	amdgpu_va_handle shadow_va_handle;
+	uint64_t shadow_va;
+	pixman_region32_t damage;
+	bool has_shadow;
+	bool damage_whole;
 };
 
+#define BUFFER_IMPLEMENTS_FLUSH
+#define BUFFER_IMPLEMENTS_DAMAGE
 #include "interface/buffer.h"
 #define CONTEXT_IMPLEMENTS_QUERY_MODIFIERS
 #include "interface/context.h"
@@ -219,6 +253,33 @@ free_bo(amdgpu_bo_handle bo, amdgpu_va_handle va_handle, size_t size,
 	amdgpu_bo_va_op(bo, 0, rounded, va, 0, AMDGPU_VA_OP_UNMAP);
 	amdgpu_bo_free(bo);
 	amdgpu_va_range_free(va_handle);
+}
+
+/* Address of the pixels the renderer should use: the shadow for scanout
+ * buffers, the BO itself otherwise (plus the import offset). */
+static uint64_t
+buffer_va(struct amdgpu_buffer *buffer)
+{
+	return (buffer->has_shadow ? buffer->shadow_va : buffer->va) +
+	       buffer->offset;
+}
+
+/* Record a rectangle written into the shadow (by an SDMA fill/copy or a CPU
+ * fallback); buffer_flush() copies exactly this damage to the scanout BO. */
+static void
+shadow_damage_rect(struct amdgpu_buffer *buffer, int32_t x, int32_t y,
+                   uint32_t width, uint32_t height)
+{
+	pixman_region32_t rect;
+
+	if (!buffer->has_shadow)
+		return;
+	pixman_region32_init_rect(&rect, x, y, width, height);
+	pixman_region32_union(&buffer->damage, &buffer->damage, &rect);
+	pixman_region32_fini(&rect);
+	pixman_region32_intersect_rect(&buffer->damage, &buffer->damage, 0, 0,
+	                               buffer->base.base.width,
+	                               buffer->base.base.height);
 }
 
 /**** Export ****/
@@ -386,6 +447,7 @@ context_create_buffer(struct wld_context *base,
 	struct amdgpu_buffer *buffer;
 	uint32_t pitch, domains;
 	uint64_t bo_flags;
+	bool shadow = false;
 
 	if (!buffer_dimensions_valid(width, height, format))
 		return NULL;
@@ -399,14 +461,17 @@ context_create_buffer(struct wld_context *base,
 
 	if (!(buffer = calloc(1, sizeof *buffer)))
 		return NULL;
+	pixman_region32_init(&buffer->damage);
 
 	/*
 	 * Scanout buffers have to sit where KMS can display them without
 	 * moving them: amdgpu_display_supported_domains() allows VRAM, and
 	 * GTT only with AMDGPU_GEM_CREATE_CPU_GTT_USWC.  Everything else
-	 * stays in cached GTT.  WLD_AMDGPU_SCANOUT picks the scanout
-	 * placement under test ("vram": VRAM + CPU_ACCESS_REQUIRED; "uswc":
-	 * GTT + CPU_GTT_USWC); the default is plain cached GTT.
+	 * stays in cached GTT.  Those placements map write-combined on the
+	 * CPU, so they render through a cached GTT shadow (has_shadow).
+	 * Default: GTT + CPU_GTT_USWC with a shadow; WLD_AMDGPU_SCANOUT=vram
+	 * selects VRAM + CPU_ACCESS_REQUIRED (shadow too), =gtt the old
+	 * cached placement without a shadow.
 	 */
 	domains = AMDGPU_GEM_DOMAIN_GTT;
 	bo_flags = 0;
@@ -416,9 +481,13 @@ context_create_buffer(struct wld_context *base,
 		if (mode && strcmp(mode, "vram") == 0) {
 			domains = AMDGPU_GEM_DOMAIN_VRAM;
 			bo_flags = AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED;
-		} else if (mode && strcmp(mode, "uswc") == 0) {
+			shadow = true;
+		} else if (mode && strcmp(mode, "gtt") == 0) {
+			/* Old cached placement, no shadow. */
+		} else {
 			domains = AMDGPU_GEM_DOMAIN_GTT;
 			bo_flags = AMDGPU_GEM_CREATE_CPU_GTT_USWC;
+			shadow = true;
 		}
 	}
 
@@ -428,10 +497,25 @@ context_create_buffer(struct wld_context *base,
 	if (!alloc_bo(context, (size_t)pitch * height, 4096,
 	              domains, bo_flags,
 	              &buffer->bo, &buffer->va_handle, &buffer->va)) {
+		pixman_region32_fini(&buffer->damage);
 		free(buffer);
 		return NULL;
 	}
 	buffer->size = (size_t)pitch * height;
+	if (shadow) {
+		if (!alloc_bo(context, buffer->size, 4096,
+		              AMDGPU_GEM_DOMAIN_GTT, 0,
+		              &buffer->shadow_bo, &buffer->shadow_va_handle,
+		              &buffer->shadow_va)) {
+			free_bo(buffer->bo, buffer->va_handle, buffer->size,
+			        buffer->va);
+			pixman_region32_fini(&buffer->damage);
+			free(buffer);
+			return NULL;
+		}
+		buffer->has_shadow = true;
+		buffer->damage_whole = true;
+	}
 	buffer->exporter.export = &export;
 	wld_buffer_add_exporter(&buffer->base.base, &buffer->exporter);
 
@@ -494,6 +578,7 @@ context_import_buffer(struct wld_context *base,
 	}
 	if (!(buffer = calloc(1, sizeof *buffer)))
 		goto error_bo;
+	pixman_region32_init(&buffer->damage);
 	if (!va_alloc(context, map_size, 4096, &va, &buffer->va_handle))
 		goto error_buffer;
 	ret = amdgpu_bo_va_op(result.buf_handle, 0, map_size, va,
@@ -577,6 +662,59 @@ bo_use(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer)
 		context->bos[context->nbos++] = buffer;
 }
 
+static bool
+range_overlaps(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1)
+{
+	return a0 < b1 && b0 < a1;
+}
+
+/*
+ * Does a transfer reading [src, src_end) and writing [dst, dst_end) depend
+ * on a transfer still pending since the last drain?  ordering.md: transfers
+ * may overlap, so RAW (new read of a pending write), WAW (new write over a
+ * pending write) and WAR (new write over a pending read) all need a NOP.
+ * An empty source range (fills) passes src == src_end == 0.
+ */
+static bool
+transfer_hazard(struct amdgpu_ctx *context,
+                uint64_t src, uint64_t src_end,
+                uint64_t dst, uint64_t dst_end)
+{
+	unsigned i;
+
+	if (context->npending >= sizeof(context->pending) /
+	                          sizeof(context->pending[0]))
+		return true;
+	for (i = 0; i < context->npending; ++i) {
+		uint64_t s = context->pending[i].start;
+		uint64_t e = context->pending[i].end;
+
+		if (context->pending[i].write) {
+			if ((src < src_end && range_overlaps(src, src_end, s, e)) ||
+			    range_overlaps(dst, dst_end, s, e))
+				return true;
+		} else if (range_overlaps(dst, dst_end, s, e)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+transfer_note(struct amdgpu_ctx *context,
+              uint64_t src, uint64_t src_end,
+              uint64_t dst, uint64_t dst_end)
+{
+	unsigned max = sizeof(context->pending) / sizeof(context->pending[0]);
+
+	if (src < src_end && context->npending < max)
+		context->pending[context->npending++] =
+		    (typeof(context->pending[0])){ src, src_end, false };
+	if (dst < dst_end && context->npending < max)
+		context->pending[context->npending++] =
+		    (typeof(context->pending[0])){ dst, dst_end, true };
+}
+
 /*
  * Make room for n dwords and register the buffers the packet references.
  * A flush drops the whole queue, the buffer list included, and the packet
@@ -614,8 +752,14 @@ emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
 	while (bytes) {
 		uint32_t n = bytes > FILL_MAX ? FILL_MAX : bytes;
 
-		if (!ib_reserve(context, 5, buffer, NULL))
+		/* One extra dword in case a drain NOP is needed. */
+		if (!ib_reserve(context, 6, buffer, NULL))
 			return false;
+		if (transfer_hazard(context, 0, 0, dst, dst + n)) {
+			/* One-DWORD NOP drains the pending transfers. */
+			context->ib[context->ib_cdw++] = SDMA_OP_NOP;
+			context->npending = 0;
+		}
 		p = context->ib + context->ib_cdw;
 		p[0] = SDMA_CONST_FILL_DW;
 		p[1] = (uint32_t)dst;
@@ -623,6 +767,7 @@ emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
 		p[3] = color;
 		p[4] = n - 1;
 		context->ib_cdw += 5;
+		transfer_note(context, 0, 0, dst, dst + n);
 		dst += n;
 		bytes -= n;
 	}
@@ -665,10 +810,20 @@ emit_rect(struct amdgpu_ctx *context,
 			             (uint64_t)bx * 4;
 			uint64_t d = dst + (uint64_t)by * dst_pitch +
 			             (uint64_t)bx * 4;
+			uint64_t s_end = s + (uint64_t)(h - 1) * src_pitch +
+			                 (uint64_t)w * 4;
+			uint64_t d_end = d + (uint64_t)(h - 1) * dst_pitch +
+			                 (uint64_t)w * 4;
 
-			if (!ib_reserve(context, 13, dst_buffer,
+			/* One extra dword in case a drain NOP is needed. */
+			if (!ib_reserve(context, 14, dst_buffer,
 			                src_buffer))
 				return false;
+			if (transfer_hazard(context, s, s_end, d, d_end)) {
+				/* One-DWORD NOP drains the pending transfers. */
+				context->ib[context->ib_cdw++] = SDMA_OP_NOP;
+				context->npending = 0;
+			}
 			p = context->ib + context->ib_cdw;
 			p[0] = SDMA_COPY_SUBWIN;
 			p[1] = (uint32_t)s;
@@ -684,6 +839,7 @@ emit_rect(struct amdgpu_ctx *context,
 			p[11] = (w - 1) | ((h - 1) << 16);
 			p[12] = 0; /* depth 1, endian swaps 0 */
 			context->ib_cdw += 13;
+			transfer_note(context, s, s_end, d, d_end);
 		}
 	}
 	return true;
@@ -694,18 +850,20 @@ emit_rect(struct amdgpu_ctx *context,
 static bool
 context_flush(struct amdgpu_ctx *context)
 {
-	amdgpu_bo_handle handles[IB_BOS + 1];
+	/* A scanout buffer with a shadow puts two BOs in the list. */
+	amdgpu_bo_handle handles[IB_BOS * 2 + 1];
 	struct amdgpu_cs_ib_info csib = { 0 };
 	struct amdgpu_cs_request request = { 0 };
 	struct amdgpu_cs_fence fence = { 0 };
 	amdgpu_bo_list_handle list = NULL;
 	uint32_t expired = 0;
-	unsigned i;
+	unsigned i, nhandles = 1;
 	int ret;
 
 	if (context->broken) {
 		context->ib_cdw = 0;
 		context->nbos = 0;
+		context->npending = 0;
 		return false;
 	}
 	if (!context->ib_cdw)
@@ -716,8 +874,11 @@ context_flush(struct amdgpu_ctx *context)
 		context->ib[context->ib_cdw++] = SDMA_OP_NOP;
 
 	handles[0] = context->ib_bo;
-	for (i = 0; i < context->nbos; ++i)
-		handles[i + 1] = context->bos[i]->bo;
+	for (i = 0; i < context->nbos; ++i) {
+		handles[nhandles++] = context->bos[i]->bo;
+		if (context->bos[i]->has_shadow)
+			handles[nhandles++] = context->bos[i]->shadow_bo;
+	}
 
 	/* dma-bufs imported from another process may still carry the
 	 * exporter's implicit fences; the engine must not read them before
@@ -737,7 +898,7 @@ context_flush(struct amdgpu_ctx *context)
 		}
 	}
 
-	ret = amdgpu_bo_list_create(context->dev, context->nbos + 1, handles,
+	ret = amdgpu_bo_list_create(context->dev, nhandles, handles,
 	                            NULL, &list);
 
 	csib.ib_mc_address = context->ib_va;
@@ -771,6 +932,7 @@ context_flush(struct amdgpu_ctx *context)
 	amdgpu_bo_list_destroy(list);
 	context->ib_cdw = 0;
 	context->nbos = 0;
+	context->npending = 0;
 	if (ret) {
 		report("amdgpu_cs_query_fence_status", ret);
 		context->broken = true;
@@ -787,6 +949,7 @@ context_flush(struct amdgpu_ctx *context)
 error:
 	context->ib_cdw = 0;
 	context->nbos = 0;
+	context->npending = 0;
 	context->broken = true;
 	return false;
 }
@@ -887,12 +1050,13 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 	uint32_t row;
 	bool ok = true;
 
+	shadow_damage_rect(dst, x, y, width, height);
 	if (context->broken) {
 		cpu_fill(dst, color, x, y, width, height);
 		return;
 	}
 	{
-		uint64_t base = dst->va + dst->offset;
+		uint64_t base = buffer_va(dst);
 
 		if (x == 0 && width * 4 == pitch) {
 			/* Whole rows: one contiguous fill. */
@@ -927,6 +1091,7 @@ renderer_copy_rectangle(struct wld_renderer *base, struct buffer *src_base,
 	if (src_base->base.impl != &wld_buffer_impl)
 		return;
 	src = amdgpu_buffer(&src_base->base);
+	shadow_damage_rect(dst, dst_x, dst_y, width, height);
 
 	if (src == dst) {
 		if (src_x == dst_x && src_y == dst_y)
@@ -949,11 +1114,11 @@ renderer_copy_rectangle(struct wld_renderer *base, struct buffer *src_base,
 	dst_pitch = dst->base.base.pitch;
 	ok = !context->broken &&
 	     emit_rect(context, src,
-	               src->va + src->offset +
+	               buffer_va(src) +
 	               (uint64_t)src_y * src_pitch + (uint64_t)src_x * 4,
 	               src_pitch, src->base.base.height,
 	               dst,
-	               dst->va + dst->offset +
+	               buffer_va(dst) +
 	               (uint64_t)dst_y * dst_pitch + (uint64_t)dst_x * 4,
 	               dst_pitch, dst->base.base.height,
 	               width, height);
@@ -1026,6 +1191,8 @@ bool
 buffer_map(struct buffer *base)
 {
 	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
+	amdgpu_bo_handle bo = buffer->has_shadow ? buffer->shadow_bo
+	                                         : buffer->bo;
 	int ret;
 
 	/* Complete queued GPU work before the CPU looks at the pixels. */
@@ -1045,7 +1212,7 @@ buffer_map(struct buffer *base)
 		}
 	}
 
-	ret = amdgpu_bo_cpu_map(buffer->bo, &base->base.map);
+	ret = amdgpu_bo_cpu_map(bo, &base->base.map);
 	if (ret) {
 		base->base.map = NULL;
 		report("amdgpu_bo_cpu_map", ret);
@@ -1059,9 +1226,120 @@ buffer_unmap(struct buffer *base)
 {
 	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
 
-	amdgpu_bo_cpu_unmap(buffer->bo);
+	amdgpu_bo_cpu_unmap(buffer->has_shadow ? buffer->shadow_bo
+	                                       : buffer->bo);
 	base->base.map = NULL;
 	return true;
+}
+
+/* CPU renderer fallbacks report what they wrote (interface/buffer.h). */
+void
+buffer_damage(struct buffer *base, pixman_region32_t *region)
+{
+	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
+
+	if (!buffer->has_shadow)
+		return;
+	if (!region) {
+		buffer->damage_whole = true;
+		return;
+	}
+	pixman_region32_union(&buffer->damage, &buffer->damage, region);
+	pixman_region32_intersect_rect(&buffer->damage, &buffer->damage, 0, 0,
+	                               base->base.width, base->base.height);
+}
+
+/* Shadow -> scanout without the engine (broken or unencodable copy). */
+static void
+shadow_copy_cpu(struct amdgpu_buffer *buffer)
+{
+	uint32_t pitch = buffer->base.base.pitch;
+	uint32_t height = buffer->base.base.height;
+	uint8_t *src, *dst;
+	int ret;
+
+	ret = amdgpu_bo_cpu_map(buffer->shadow_bo, (void **)&src);
+	if (ret) {
+		report("amdgpu_bo_cpu_map(shadow)", ret);
+		return;
+	}
+	ret = amdgpu_bo_cpu_map(buffer->bo, (void **)&dst);
+	if (ret) {
+		report("amdgpu_bo_cpu_map(scanout)", ret);
+		amdgpu_bo_cpu_unmap(buffer->shadow_bo);
+		return;
+	}
+	if (buffer->damage_whole) {
+		memcpy(dst, src, (size_t)pitch * height);
+	} else {
+		pixman_box32_t *boxes;
+		int n, i;
+
+		boxes = pixman_region32_rectangles(&buffer->damage, &n);
+		for (i = 0; i < n; ++i) {
+			int32_t x1 = boxes[i].x1, y;
+			size_t bytes = (size_t)(boxes[i].x2 - x1) * 4;
+
+			for (y = boxes[i].y1; y < boxes[i].y2; ++y)
+				memcpy(dst + (size_t)y * pitch + (size_t)x1 * 4,
+				       src + (size_t)y * pitch + (size_t)x1 * 4,
+				       bytes);
+		}
+	}
+	amdgpu_bo_cpu_unmap(buffer->bo);
+	amdgpu_bo_cpu_unmap(buffer->shadow_bo);
+}
+
+/*
+ * End of wld_flush() for the renderer's target: everything the frame drew is
+ * in the shadow, so copy the damage to the scanout BO now.  The copy packets
+ * go through emit_rect(), so a one-DWORD NOP drains the fills and copies
+ * queued before them (ordering.md) and the BOs are registered with the
+ * submission.  They are submitted by the next context_flush() (export_fence,
+ * wld_flush of the renderer, or buffer_map).
+ */
+void
+buffer_flush(struct buffer *base)
+{
+	struct amdgpu_buffer *buffer = amdgpu_buffer(&base->base);
+	struct amdgpu_ctx *context = buffer->context;
+	uint32_t pitch = buffer->base.base.pitch;
+	uint32_t height = buffer->base.base.height;
+	uint32_t width = buffer->base.base.width;
+	bool ok = true;
+
+	if (!buffer->has_shadow)
+		return;
+	if (buffer->damage_whole) {
+		ok = !context->broken &&
+		     emit_rect(context, buffer, buffer->shadow_va, pitch, height,
+		               buffer, buffer->va + buffer->offset, pitch, height,
+		               width, height);
+	} else if (pixman_region32_not_empty(&buffer->damage)) {
+		pixman_box32_t *boxes;
+		int n, i;
+
+		boxes = pixman_region32_rectangles(&buffer->damage, &n);
+		for (i = 0; i < n && ok; ++i) {
+			int32_t x1 = boxes[i].x1, y1 = boxes[i].y1;
+			uint32_t w = boxes[i].x2 - x1, h = boxes[i].y2 - y1;
+			uint64_t off = (uint64_t)y1 * pitch + (uint64_t)x1 * 4;
+
+			ok = !context->broken &&
+			     emit_rect(context, buffer,
+			               buffer->shadow_va + off, pitch, height,
+			               buffer,
+			               buffer->va + buffer->offset + off,
+			               pitch, height, w, h);
+		}
+	}
+	if (!ok) {
+		/* Broken engine: the scanout BO must still get the pixels, or
+		 * the screen keeps showing stale content. */
+		shadow_copy_cpu(buffer);
+	}
+	pixman_region32_clear(&buffer->damage);
+	buffer->damage_whole = false;
 }
 
 void
@@ -1075,7 +1353,12 @@ buffer_destroy(struct buffer *base)
 		context_flush(buffer->context);
 
 	if (base->base.map)
-		amdgpu_bo_cpu_unmap(buffer->bo);
+		amdgpu_bo_cpu_unmap(buffer->has_shadow ? buffer->shadow_bo
+		                                       : buffer->bo);
+	if (buffer->has_shadow)
+		free_bo(buffer->shadow_bo, buffer->shadow_va_handle,
+		        buffer->size, buffer->shadow_va);
+	pixman_region32_fini(&buffer->damage);
 	free_bo(buffer->bo, buffer->va_handle, buffer->size, buffer->va);
 	free(buffer);
 }
