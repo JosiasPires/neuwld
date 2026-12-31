@@ -138,6 +138,15 @@
 #define PKT3_COMPUTE(op, count) (PKT3(op, count) | (1u << 1))
 #define PKT3_SET_SH_REG 0x76
 #define PKT3_DISPATCH_DIRECT 0x15
+#define PKT3_EVENT_WRITE 0x46
+/* EVENT_TYPE(7) | EVENT_INDEX(4) = CS_PARTIAL_FLUSH: kernel
+ * gfx_v9_0_do_edc_gpr_workarounds() (gfx_v9_0.c lines 4856-4857) writes
+ * exactly this packet after every DISPATCH_DIRECT on compute_ring[0];
+ * EVENT_TYPE/EVENT_INDEX shifts and EVENT_INDEX 4 for CS_PARTIAL_FLUSH are
+ * in soc15d.h lines 295-296 and 311.  It waits for the compute waves to
+ * finish before the next packet, which serializes overlapping dispatches
+ * in the same IB. */
+#define CS_PARTIAL_FLUSH_PACKET 0x00000407u
 #define GFX_COMPUTE_NOP 0xffff1000u
 
 #define REG_COMPUTE_START_X 0x204
@@ -157,7 +166,8 @@
 	((COMPUTE_USER_SGPR_COUNT << 1) | (1u << 7) | (1u << 8))
 #define COMPUTE_BLEND_FLAG_SRC_XRGB 1u
 #define COMPUTE_BLEND_FLAG_DST_XRGB 2u
-/* One blend dispatch is 57 dwords; reserve 64 (padded on submission). */
+/* One blend dispatch plus its CS_PARTIAL_FLUSH is 59 dwords; reserve 64
+ * (the IB is padded to 8 dwords on submission). */
 #define COMPUTE_DISPATCH_DWORDS 64
 /* Small areas may stay on the CPU; the threshold is defined by Phase 5
  * measurements (0 = every area goes to the GPU when enabled). */
@@ -1593,7 +1603,9 @@ compute_dispatch_rect(struct amdgpu_ctx *context,
 	p[2] = h;
 	p[3] = 1;
 	p[4] = 1; /* COMPUTE_DISPATCH_INITIATOR.COMPUTE_SHADER_EN */
-	context->ib_cdw += 5;
+	p[5] = PKT3_COMPUTE(PKT3_EVENT_WRITE, 0);
+	p[6] = CS_PARTIAL_FLUSH_PACKET;
+	context->ib_cdw += 7;
 	context->stats.compute_dispatches++;
 	return true;
 }

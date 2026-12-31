@@ -103,6 +103,15 @@ same zero-difference result.
 
 ### Backend integration (Phase 3)
 
+Dispatches are serialized with a CS_PARTIAL_FLUSH event write after each
+DISPATCH_DIRECT (`PKT3_EVENT_WRITE 0x46`, payload `0x00000407` =
+`EVENT_TYPE(7)|EVENT_INDEX(4)`), the same sequence kernel
+`gfx_v9_0_do_edc_gpr_workarounds()` writes on `compute_ring[0]`
+(`gfx_v9_0.c:4856-4857`); `soc15d.h:295-296,311` gives the field shifts and
+`EVENT_INDEX__CS_PARTIAL_FLUSH=4`.  Without it two overlapping dispatches in
+one IB were observed to race (`many_sources` mismatch), because the command
+processor may overlap dispatches.
+
 `amdgpu.c` embeds `blend_region.bin.h` and, when the GPU is GFX9
 Renoir/gfx90c (family RV, external rev 0x91, compute ring 9.0) and
 `WLD_AMDGPU_COMPUTE=1`, queues one DISPATCH_DIRECT per clip rectangle on the
