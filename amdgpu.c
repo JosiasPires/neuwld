@@ -793,32 +793,54 @@ ib_reserve(struct amdgpu_ctx *context, uint32_t n,
 /* SDMA_PKT_CONSTANT_FILL: 5 dwords, count = bytes - 1 (multiple of 4),
  * split at the 22-bit count limit. */
 static bool
-emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
-          uint64_t dst, uint32_t bytes, uint32_t color)
+emit_fill_packet(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
+                 uint64_t dst, uint32_t bytes, uint32_t color)
 {
 	uint32_t *p;
 
+	if (!ib_reserve(context, 5, buffer, NULL))
+		return false;
+	context->stats.fills++;
+	p = context->ib + context->ib_cdw;
+	p[0] = SDMA_CONST_FILL_DW;
+	p[1] = (uint32_t)dst;
+	p[2] = (uint32_t)(dst >> 32);
+	p[3] = color;
+	p[4] = bytes - 1;
+	context->ib_cdw += 5;
+	return true;
+}
+
+/*
+ * Start one fill rectangle: the hazard is checked once for the whole
+ * rectangle (bounding range [start, end)), not per row packet, so a partial
+ * fill no longer adds one pending entry per row and drains the engine every
+ * 64 rows.  Reserves the first packet plus room for a possible drain NOP.
+ */
+static bool
+fill_rect_begin(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
+                uint64_t start, uint64_t end)
+{
+	if (!ib_reserve(context, 6, buffer, NULL))
+		return false;
+	if (transfer_hazard(context, 0, 0, start, end)) {
+		/* One-DWORD NOP drains the pending transfers. */
+		context->ib[context->ib_cdw++] = SDMA_OP_NOP;
+		context->npending = 0;
+		context->stats.drains++;
+	}
+	return true;
+}
+
+static bool
+emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
+          uint64_t dst, uint32_t bytes, uint32_t color)
+{
 	while (bytes) {
 		uint32_t n = bytes > FILL_MAX ? FILL_MAX : bytes;
 
-		/* One extra dword in case a drain NOP is needed. */
-		if (!ib_reserve(context, 6, buffer, NULL))
+		if (!emit_fill_packet(context, buffer, dst, n, color))
 			return false;
-		if (transfer_hazard(context, 0, 0, dst, dst + n)) {
-			/* One-DWORD NOP drains the pending transfers. */
-			context->ib[context->ib_cdw++] = SDMA_OP_NOP;
-			context->npending = 0;
-			context->stats.drains++;
-		}
-		context->stats.fills++;
-		p = context->ib + context->ib_cdw;
-		p[0] = SDMA_CONST_FILL_DW;
-		p[1] = (uint32_t)dst;
-		p[2] = (uint32_t)(dst >> 32);
-		p[3] = color;
-		p[4] = n - 1;
-		context->ib_cdw += 5;
-		transfer_note(context, 0, 0, dst, dst + n);
 		dst += n;
 		bytes -= n;
 	}
@@ -1167,25 +1189,33 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 	bool ok = true;
 
 	shadow_damage_rect(dst, x, y, width, height);
+	if (!width || !height)
+		return;
 	if (context->broken) {
 		cpu_fill(dst, color, x, y, width, height);
 		return;
 	}
 	{
-		uint64_t base = buffer_va(dst);
+		uint64_t base = buffer_va(dst) + (uint64_t)y * pitch +
+		                (uint64_t)x * 4;
+		bool rows = x == 0 && width * 4 == pitch;
+		uint64_t end = rows ? base + (uint64_t)height * pitch
+		                    : base + (uint64_t)(height - 1) * pitch +
+		                      (uint64_t)width * 4;
 
-		if (x == 0 && width * 4 == pitch) {
-			/* Whole rows: one contiguous fill. */
-			ok = emit_fill(context, dst,
-			               base + (uint64_t)y * pitch,
-			               pitch * height, color);
-		} else {
-			for (row = 0; row < height && ok; ++row)
-				ok = emit_fill(context, dst,
-				               base +
-				               (uint64_t)(y + row) * pitch +
-				               (size_t)x * 4,
-				               width * 4, color);
+		ok = fill_rect_begin(context, dst, base, end);
+		if (ok) {
+			if (rows) {
+				/* Whole rows: one contiguous fill. */
+				ok = emit_fill(context, dst, base,
+				               pitch * height, color);
+			} else {
+				for (row = 0; row < height && ok; ++row)
+					ok = emit_fill_packet(context, dst,
+					    base + (uint64_t)row * pitch,
+					    width * 4, color);
+			}
+			transfer_note(context, 0, 0, base, end);
 		}
 	}
 	if (!ok)
