@@ -27,3 +27,20 @@ The DRM dispatch regression check is registered with Meson. Building compiles
 the check without executing it; run it explicitly with
 `meson test -C build --print-errorlogs`. It uses mocked devices and does not
 open a GPU or start a compositor.
+
+The amdgpu DRM backend (included by `-Ddrivers=auto`, or explicitly
+`-Ddrivers=amdgpu`) also has a GFX9 compute path for blending and scaled
+blending. It is enabled by default
+only on Renoir/gfx90c (family RV, external rev 0x91, compute ring 9.0), where
+`blend_region` and `blend_scaled` areas of at least 128x128 pixels run as PM4
+`DISPATCH_DIRECT` compute shaders (`shaders/blend_region.comp.s` and
+`shaders/blend_scaled.comp.s`); smaller areas and every unsupported case fall
+back to pixman. `WLD_AMDGPU_COMPUTE=0` disables the compute path and other
+GPUs never use it. `WLD_AMDGPU_MIN_PIXELS` and
+`WLD_AMDGPU_SCALED_MIN_PIXELS` override the thresholds for development, and
+`WLD_AMDGPU_STATS=1` prints blend/scaled GPU/CPU counters at context destroy.
+The isolated checks are `compute_test`, `blend_test`, `compute_blend_test`,
+`scaled_test`, `amdgpu_backend_test` and `amdgpu_dmabuf_test`; they need
+`/dev/dri/renderD128` and exit 77 when no amdgpu SDMA 4.x context exists.
+Suspend/resume and VT switching were exercised with the compute path on
+(s2idle and deep, translucent client pixels checked before and after).

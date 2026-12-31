@@ -3,9 +3,10 @@
  * 2D acceleration on the SDMA 4.x engine of AMD GPUs, without Mesa, OpenGL,
  * Vulkan or GBM: fills are SDMA_PKT_CONSTANT_FILL packets and rectangle
  * copies are SDMA_PKT_COPY_LINEAR_SUBWIN packets, written into an indirect
- * buffer submitted through libdrm_amdgpu. Blending and text stay on the
- * existing CPU paths (wld_blend_region, default_draw_text), which work
- * because every buffer here is a linear, cached, CPU-mappable GTT buffer.
+ * buffer submitted through libdrm_amdgpu. Text stays on the existing CPU
+ * path (default_draw_text), which works because every buffer here is a
+ * linear, cached, CPU-mappable GTT buffer; blending uses the GFX9 compute
+ * path described below when available and falls back to pixman otherwise.
  *
  * Packet layouts and IB rules come from (see test/sdma-test.c for the
  * isolated probe of the same encoders):
@@ -43,13 +44,14 @@
  * touched region, and buffer_flush() copies only that damage from the shadow
  * to the scanout BO with SDMA (CPU memcpy when the engine is broken).
  *
- * Blend: when the GPU is a GFX9 Renoir/gfx90c (family RV, external rev
- * 0x91, compute ring 9.0) and WLD_AMDGPU_COMPUTE=1 is set, wld_blend_region()
- * queues DISPATCH_DIRECT packets of shaders/blend_region.comp.s on the
- * compute ring instead of mapping both buffers and blending on the CPU,
- * and wld_blend_scaled() queues shaders/blend_scaled.comp.s (bilinear
- * scaling with pixman's transform/filter); any unsupported case falls back
- * to the pixman CPU path.
+ * Blend: on a GFX9 Renoir/gfx90c (family RV, external rev 0x91, compute
+ * ring 9.0) wld_blend_region() queues DISPATCH_DIRECT packets of
+ * shaders/blend_region.comp.s on the compute ring instead of mapping both
+ * buffers and blending on the CPU, and wld_blend_scaled() queues
+ * shaders/blend_scaled.comp.s (bilinear scaling with pixman's transform/
+ * filter); any unsupported case falls back to the pixman CPU path.  The
+ * compute path is on by default only on that GPU and WLD_AMDGPU_COMPUTE=0
+ * disables it; other GPUs never use the shaders.
  * Every global load/store in the shader uses GLC=1|SLC=1 (L1/L2 bypass) so
  * compute is coherent with CPU writes to the cached GTT shadow and with
  * SDMA fills/copies without explicit cache flushes.  The SDMA and compute
@@ -59,8 +61,8 @@
  * through AMDGPU_CHUNK_ID_DEPENDENCIES; the compute and SDMA BOs (plus the
  * shader BO and any shadow BOs) go in the BO list.  Any unsupported format,
  * disabled or broken engine, timeout or small area falls back to the pixman
- * CPU path (wld_blend_region_cpu).  The shader stays off by default until
- * the Phase 5 measurements decide; WLD_AMDGPU_COMPUTE=0 keeps it off.
+ * CPU path (wld_blend_region_cpu).  The compute path is on by default on a
+ * supported GPU; WLD_AMDGPU_COMPUTE=0 disables it.
  *
  * Buffers are linear GTT buffers.  Export answers HANDLE, PRIME_FD,
  * MODIFIER and LAYOUT (one plane); import takes a PRIME fd or a
@@ -74,8 +76,7 @@
  * only ordering that means anything -- callers defer on the descriptor and
  * retry); export_fence flushes, waits and returns -1 ("already completed").
  *
- * There is no GPU blending and no read_pixels(): text and blend stay on the
- * CPU paths.
+ * There is no read_pixels(): text stays on the CPU paths.
  */
 
 #include "drm-private.h"
@@ -466,9 +467,9 @@ parse_min_pixels(const char *name, uint64_t def)
 	return a;
 }
 
-/* Optional GFX9 compute blend: enabled only with WLD_AMDGPU_COMPUTE=1 on a
- * supported GPU (GFX9 Renoir/gfx90c with a compute ring).  Any failure here
- * leaves compute_enabled false, so blend calls take the pixman path. */
+/* GFX9 compute blend: enabled by default on a supported GPU (GFX9 Renoir/
+ * gfx90c with a compute ring); WLD_AMDGPU_COMPUTE=0 disables it.  Any failure
+ * here leaves compute_enabled false, so blend calls take the pixman path. */
 static void
 compute_setup(struct amdgpu_ctx *context)
 {
@@ -483,7 +484,7 @@ compute_setup(struct amdgpu_ctx *context)
 	    "WLD_AMDGPU_SCALED_MIN_PIXELS", COMPUTE_SCALED_MIN_PIXELS);
 	if (!context->compute_supported)
 		return;
-	if (!env || strcmp(env, "1") != 0)
+	if (env && strcmp(env, "0") == 0)
 		return;
 	if (!ib_slot_init(context, &context->cib, AMDGPU_HW_IP_COMPUTE))
 		return;

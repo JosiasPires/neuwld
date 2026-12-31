@@ -175,16 +175,16 @@ DISPATCH_DIRECT (`PKT3_EVENT_WRITE 0x46`, payload `0x00000407` =
 one IB were observed to race (`many_sources` mismatch), because the command
 processor may overlap dispatches.
 
-`amdgpu.c` embeds `blend_region.bin.h` and, when the GPU is GFX9
-Renoir/gfx90c (family RV, external rev 0x91, compute ring 9.0) and
-`WLD_AMDGPU_COMPUTE=1`, queues one DISPATCH_DIRECT per clip rectangle on the
-compute ring.  SDMA and compute batches are kept in program order: switching
-engines submits the open IB, each submission carries
+`amdgpu.c` embeds `blend_region.bin.h` and, on GFX9 Renoir/gfx90c (family
+RV, external rev 0x91, compute ring 9.0), queues one DISPATCH_DIRECT per clip
+rectangle on the compute ring by default; `WLD_AMDGPU_COMPUTE=0` disables
+it and other GPUs never use it.  SDMA and compute batches are kept in
+program order: switching engines submits the open IB, each submission carries
 `AMDGPU_CHUNK_ID_DEPENDENCIES` for the previous one, and every BO used
-(source, destination, shadow, shader and IB) is in the BO list.  The
-shader stays off unless explicitly enabled until Phase 5; any unsupported
-format, disabled/broken engine, timeout or small area takes
-`wld_blend_region_cpu()` (pixman).
+(source, destination, shadow, shader and IB) is in the BO list.  Any
+unsupported format, disabled/broken engine, timeout or area under 128x128
+takes `wld_blend_region_cpu()` (pixman); `blend_scaled` uses the same
+default and a 128x128 minimum.
 
 ## Instruction and ABI provenance
 

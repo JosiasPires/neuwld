@@ -1,12 +1,13 @@
 /* wld: compute-blend-test.c
  *
  * Phase 3 integration check of the GFX9 compute blend through the public wld
- * API (WLD_AMDGPU_COMPUTE=1): blend_region compared with pixman on normal
- * and scanout (shadow) targets, interleaved SDMA fill/copy and compute
- * blends, cache coherence CPU -> compute -> SDMA -> CPU, formats, offsets,
- * odd sizes, clip regions, renderer clip, many source buffers (BO list > 64)
- * and the WLD_AMDGPU_COMPUTE=0 fallback.  Needs an AMD GPU with SDMA 4.x;
- * exits 77 when there is no amdgpu context.
+ * API: blend_region compared with pixman on normal and scanout (shadow)
+ * targets, interleaved SDMA fill/copy and compute blends, cache coherence
+ * CPU -> compute -> SDMA -> CPU, formats, offsets, odd sizes, clip regions,
+ * renderer clip and many source buffers (BO list > 64).  Runs the default
+ * (WLD_AMDGPU_COMPUTE unset, expected compute on gfx90c), explicit =1 and
+ * =0 fallback, and checks the destroy stats for blend_gpu/blend_cpu.  Needs
+ * an AMD GPU with SDMA 4.x; exits 77 when there is no amdgpu context.
  */
 
 #include "../wld.h"
@@ -525,17 +526,72 @@ out:
 	return ok;
 }
 
+static void
+destroy_with_stats(struct wld_context *context, int want_gpu, unsigned *pass,
+                   unsigned *fail, const char *kind)
+{
+	char buf[4096];
+	FILE *tmp = tmpfile();
+	int saved = -1, n;
+	unsigned calls = 0, gpu = 0, cpu = 0;
+	char *p;
+
+	if (tmp) {
+		saved = dup(STDERR_FILENO);
+		setenv("WLD_AMDGPU_STATS", "1", 1);
+		dup2(fileno(tmp), STDERR_FILENO);
+	}
+	wld_destroy_context(context);
+	if (!tmp) {
+		printf("stats check (%s): tmpfile failed\n", kind);
+		++*fail;
+		return;
+	}
+	fflush(stderr);
+	if (saved >= 0) {
+		dup2(saved, STDERR_FILENO);
+		close(saved);
+	}
+	lseek(fileno(tmp), 0, SEEK_SET);
+	n = read(fileno(tmp), buf, sizeof(buf) - 1);
+	if (n < 0)
+		n = 0;
+	buf[n] = 0;
+	fclose(tmp);
+	if (strcmp(kind, "scaled") == 0) {
+		p = strstr(buf, "scaled_calls=");
+		if (p)
+			sscanf(p, "scaled_calls=%u scaled_gpu=%u scaled_cpu=%u",
+			       &calls, &gpu, &cpu);
+	} else {
+		p = strstr(buf, "blend_calls=");
+		if (p)
+			sscanf(p, "blend_calls=%u gpu=%u cpu=%u", &calls, &gpu, &cpu);
+	}
+	if (calls == 0 || (want_gpu ? (gpu == 0 || cpu != 0) : (gpu != 0 || cpu == 0))) {
+		printf("stats check (%s want_gpu=%d): calls=%u gpu=%u cpu=%u\n",
+		       kind, want_gpu, calls, gpu, cpu);
+		++*fail;
+	} else {
+		++*pass;
+	}
+}
+
 static int
-run_with_env(int compute_on)
+run_with_env(int mode)
 {
 	struct wld_context *context;
 	struct wld_renderer *renderer;
 	unsigned pass = 0, fail = 0;
 	bool ok;
 	int fd;
+	int compute_on = mode != 0;
 
 	setenv("WLD_DRM_DRIVER", "amdgpu", 1);
-	setenv("WLD_AMDGPU_COMPUTE", compute_on ? "1" : "0", 1);
+	if (mode < 0)
+		unsetenv("WLD_AMDGPU_COMPUTE");
+	else
+		setenv("WLD_AMDGPU_COMPUTE", mode ? "1" : "0", 1);
 	/* These tests exercise the compute path even for small test areas; the
 	 * production min-pixel threshold is tested by the Phase 5 scenes. */
 	setenv("WLD_AMDGPU_MIN_PIXELS", "0", 1);
@@ -557,8 +613,8 @@ run_with_env(int compute_on)
 		close(fd);
 		return 1;
 	}
-	printf("=== compute blend integration, WLD_AMDGPU_COMPUTE=%d ===\n",
-	       compute_on);
+	printf("=== compute blend integration, WLD_AMDGPU_COMPUTE=%s ===\n",
+	       mode < 0 ? "unset (default)" : mode ? "1" : "0");
 
 	/* formats, odd sizes, offsets, clips, renderer clip */
 	{
@@ -619,11 +675,12 @@ run_with_env(int compute_on)
 		ok = test_shadow(context, renderer, "vram");
 		if (ok) ++pass; else ++fail;
 	}
-	printf("%s: %u passed, %u failed\n",
-	       compute_on ? "compute" : "cpu-fallback", pass, fail);
 	wld_destroy_renderer(renderer);
-	wld_destroy_context(context);
+	destroy_with_stats(context, compute_on, &pass, &fail, "blend");
 	close(fd);
+	printf("%s: %u passed, %u failed\n",
+	       mode < 0 ? "compute-default" : compute_on ? "compute" : "cpu-fallback",
+	       pass, fail);
 	return fail ? 1 : 0;
 }
 
@@ -633,9 +690,12 @@ main(void)
 	int r;
 
 	setvbuf(stdout, NULL, _IONBF, 0);
-	r = run_with_env(1);
+	r = run_with_env(-1);
 	if (r == 77)
 		return 77;
+	if (r != 0)
+		return r;
+	r = run_with_env(1);
 	if (r != 0)
 		return r;
 	return run_with_env(0);
