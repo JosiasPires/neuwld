@@ -200,6 +200,16 @@ if drm.found()
       override_options: ['b_ndebug=false'],
     )
     test('amdgpu_compute', compute_test, timeout: 30)
+
+    # Compares the compute blend against pixman pixel by pixel; exits 77
+    # (skip) outside GFX9 Renoir/gfx90c.
+    blend_test = executable('blend_test', 'test/blend-test.c',
+      dependencies: requires + requires_private,
+      c_args: ['-D_POSIX_C_SOURCE=200809L'],
+      implicit_include_directories: false,
+      override_options: ['b_ndebug=false'],
+    )
+    test('amdgpu_blend', blend_test, timeout: 120)
   endif
 endif
 
