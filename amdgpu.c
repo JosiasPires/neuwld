@@ -47,9 +47,12 @@
  * 0x91, compute ring 9.0) and WLD_AMDGPU_COMPUTE=1 is set, wld_blend_region()
  * queues DISPATCH_DIRECT packets of shaders/blend_region.comp.s on the
  * compute ring instead of mapping both buffers and blending on the CPU.
- * Every global load/store in the shader uses GLC=1|SLC=1 (L1/L2 bypass) so
- * compute is coherent with CPU writes to the cached GTT shadow and with
- * SDMA fills/copies without explicit cache flushes.  The SDMA and compute
+ * The shader uses the default cache policy; each compute batch starts and
+ * every dispatch ends with an ACQUIRE_MEM cache invalidation/writeback
+ * packet (PKT3_ACQUIRE_MEM, the five CP_COHER_CNTL bits of kernel
+ * gfx_v9_0_emit_mem_sync(): SH_ICACHE, SH_KCACHE, TC, TCL1, TC_WB), so
+ * compute stays coherent with CPU writes to the cached GTT shadow and with
+ * SDMA fills/copies without bypassing L1/L2.  The SDMA and compute
  * rings are kept in program order: consecutive operations of one engine go
  * into that engine's IB (one submission per batch), switching engines
  * submits the open batch, and every submission depends on the previous one
@@ -147,6 +150,18 @@
  * finish before the next packet, which serializes overlapping dispatches
  * in the same IB. */
 #define CS_PARTIAL_FLUSH_PACKET 0x00000407u
+/* PACKET3_ACQUIRE_MEM: opcode 0x58, count 5 (6 payload dwords), from
+ * soc15d.h lines 392-423; payload/CP_COHER_CNTL bits are exactly
+ * gfx_v9_0_emit_mem_sync() (gfx_v9_0.c lines 5726-5741), which the GFX9
+ * compute ring exposes as .emit_mem_sync/.emit_pipeline_sync
+ * (gfx_v9_0.c lines 7772/7783): SH_ICACHE_ACTION_ENA(1)<<29,
+ * SH_KCACHE_ACTION_ENA(1)<<27, TC_ACTION_ENA(1)<<23,
+ * TCL1_ACTION_ENA(1)<<22, TC_WB_ACTION_ENA(1)<<18; CP_COHER_SIZE
+ * 0xffffffff/0xffffff, BASE 0, POLL_INTERVAL 0x0a.  It invalidates shader
+ * L1/scalar caches and L1 data, and writes back + invalidates L2. */
+#define PKT3_ACQUIRE_MEM 0x58
+#define ACQUIRE_MEM_CP_COHER_CNTL 0x28c40000u
+#define COMPUTE_ACQUIRE_MEM_DWORDS 7
 #define GFX_COMPUTE_NOP 0xffff1000u
 
 #define REG_COMPUTE_START_X 0x204
@@ -166,9 +181,10 @@
 	((COMPUTE_USER_SGPR_COUNT << 1) | (1u << 7) | (1u << 8))
 #define COMPUTE_BLEND_FLAG_SRC_XRGB 1u
 #define COMPUTE_BLEND_FLAG_DST_XRGB 2u
-/* One blend dispatch plus its CS_PARTIAL_FLUSH is 59 dwords; reserve 64
- * (the IB is padded to 8 dwords on submission). */
-#define COMPUTE_DISPATCH_DWORDS 64
+/* One blend dispatch (58 dwords including its CS_PARTIAL_FLUSH) plus its
+ * trailing ACQUIRE_MEM (7 dwords) is 65 dwords; reserve 72 (the IB is padded
+ * to 8 dwords on submission). */
+#define COMPUTE_DISPATCH_DWORDS 72
 /* Small areas may stay on the CPU; the threshold is defined by Phase 5
  * measurements (0 = every area goes to the GPU when enabled). */
 #define COMPUTE_MIN_PIXELS 0u
@@ -217,6 +233,7 @@ struct amdgpu_ctx {
 	/* GFX9 compute blend. */
 	bool compute_supported;
 	bool compute_enabled;
+	bool compute_synced; /* ACQUIRE_MEM emitted at the start of this batch */
 	amdgpu_bo_handle shader_bo;
 	amdgpu_va_handle shader_va_handle;
 	uint64_t shader_va;
@@ -239,7 +256,7 @@ struct amdgpu_ctx {
 		unsigned full_flushes, partial_flushes;
 		uint64_t copy_bytes;
 		unsigned sdma_submits, compute_submits;
-		unsigned compute_dispatches;
+		unsigned compute_dispatches, compute_acquires;
 		unsigned blend_calls, blend_gpu, blend_cpu;
 		uint64_t blend_pixels;
 	} stats;
@@ -868,6 +885,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        "wait_ms=%.1f drains=%u fills=%u copies=%u "
 		        "flush_full=%u flush_partial=%u copy_mb=%.1f "
 		        "| sdma/compute_submits=%u/%u compute_dispatches=%u "
+		        "compute_acquires=%u "
 		        "blend_calls=%u gpu=%u cpu=%u blend_mpx=%.2f "
 		        "| internal/rend/export/map: "
 		        "submits=%u/%u/%u/%u calls=%u/%u/%u/%u "
@@ -881,6 +899,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        context->stats.sdma_submits,
 		        context->stats.compute_submits,
 		        context->stats.compute_dispatches,
+		        context->stats.compute_acquires,
 		        context->stats.blend_calls,
 		        context->stats.blend_gpu,
 		        context->stats.blend_cpu,
@@ -1054,6 +1073,7 @@ batch_begin(struct amdgpu_ctx *context, enum amdgpu_batch engine)
 	context->ib_cdw = 0;
 	context->nbos = 0;
 	context->npending = 0;
+	context->compute_synced = false;
 	return true;
 }
 
@@ -1551,9 +1571,32 @@ compute_emit_sh_reg1(struct amdgpu_ctx *context, uint32_t reg, uint32_t value)
 	return compute_emit_sh_reg(context, reg, &value, 1);
 }
 
-/* Append one DISPATCH_DIRECT (plus its COMPUTE_* register setup) for a
- * rectangle of w*h pixels.  The caller has reserved space and registered the
- * destination/source buffers in the batch's BO list. */
+/* Append one ACQUIRE_MEM invalidation/writeback packet (7 dwords). */
+static bool
+compute_emit_acquire_mem(struct amdgpu_ctx *context)
+{
+	uint32_t *p;
+
+	if (context->ib_cdw + COMPUTE_ACQUIRE_MEM_DWORDS > IB_DWORDS)
+		return false;
+	p = context->ib + context->ib_cdw;
+	p[0] = PKT3(PKT3_ACQUIRE_MEM, 5);
+	p[1] = ACQUIRE_MEM_CP_COHER_CNTL;
+	p[2] = 0xffffffffu;
+	p[3] = 0x00ffffffu;
+	p[4] = 0;
+	p[5] = 0;
+	p[6] = 0x0000000au;
+	context->ib_cdw += COMPUTE_ACQUIRE_MEM_DWORDS;
+	context->stats.compute_acquires++;
+	context->compute_synced = true;
+	return true;
+}
+
+/* Append one DISPATCH_DIRECT (plus its COMPUTE_* register setup and trailing
+ * CS_PARTIAL_FLUSH + ACQUIRE_MEM) for a rectangle of w*h pixels.  The caller
+ * has reserved space and registered the destination/source buffers in the
+ * batch's BO list. */
 static bool
 compute_dispatch_rect(struct amdgpu_ctx *context,
                       uint64_t dst_ptr, uint64_t src_ptr,
@@ -1570,7 +1613,10 @@ compute_dispatch_rect(struct amdgpu_ctx *context,
 	uint32_t user[COMPUTE_USER_SGPR_COUNT] = { 0 };
 	uint32_t *p;
 
-	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS > IB_DWORDS)
+	if (context->ib_cdw + COMPUTE_DISPATCH_DWORDS +
+	    (context->compute_synced ? 0 : COMPUTE_ACQUIRE_MEM_DWORDS) > IB_DWORDS)
+		return false;
+	if (!context->compute_synced && !compute_emit_acquire_mem(context))
 		return false;
 	user[0] = (uint32_t)dst_ptr;
 	user[1] = (uint32_t)(dst_ptr >> 32);
@@ -1607,6 +1653,8 @@ compute_dispatch_rect(struct amdgpu_ctx *context,
 	p[6] = CS_PARTIAL_FLUSH_PACKET;
 	context->ib_cdw += 7;
 	context->stats.compute_dispatches++;
+	if (!compute_emit_acquire_mem(context))
+		return false;
 	return true;
 }
 
@@ -1685,7 +1733,8 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 		pixman_region32_fini(&clip);
 		goto cpu;
 	}
-	need = (uint32_t)nrects * COMPUTE_DISPATCH_DWORDS;
+	need = (uint32_t)nrects * COMPUTE_DISPATCH_DWORDS +
+	       COMPUTE_ACQUIRE_MEM_DWORDS;
 	if (!batch_begin(context, BATCH_COMPUTE)) {
 		pixman_region32_fini(&clip);
 		goto cpu;
