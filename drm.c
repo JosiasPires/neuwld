@@ -33,14 +33,15 @@
 /*
  * In priority order.
  *
- * The generic GBM/EGL backend comes first because it is the only accelerated
- * one that understands DRM format modifiers and can wait on a client's
- * fences. The hardware-specific backends below have neither: they cannot
- * enumerate modifiers, so swc advertises DRM_FORMAT_MOD_INVALID and a client
- * hands over its dma-buf with no layout information, which these backends
- * then read as if it were untiled. Current Mesa renders into tiled buffers on
- * every generation they cover, so what they blit is misinterpreted rather
- * than merely unaccelerated.
+ * The generic GBM/EGL backend comes first: it understands whatever modifiers a
+ * client's renderer produces. amdgpu sits behind it for systems without a
+ * usable EGL stack; it drives SDMA directly and only knows linear buffers
+ * (it advertises DRM_FORMAT_MOD_LINEAR on purpose). intel and nouveau cannot
+ * enumerate modifiers at all, so swc advertises DRM_FORMAT_MOD_INVALID and a
+ * client hands over its dma-buf with no layout information, which those
+ * backends then read as if it were untiled. Current Mesa renders into tiled
+ * buffers on every generation they cover, so what they blit is
+ * misinterpreted rather than merely unaccelerated.
  *
  * They stay as fallbacks for systems with no usable GBM/EGL stack, where
  * clients render in software into linear buffers and the distinction does not

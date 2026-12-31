@@ -26,9 +26,20 @@
  *   drains dependent transfers
  * - aros-development-team/AROS#2138 amdgpu_2d.c: the same shape of driver
  *
- * What this file does not do yet (phases 3 and 4 of the project): exporting
- * and importing PRIME/dma-buf buffers, advertising DRM_FORMAT_MOD_LINEAR
- * through query_modifiers, and sync_file fences.
+ * Buffers are linear GTT buffers.  Export answers HANDLE, PRIME_FD,
+ * MODIFIER and LAYOUT (one plane); import takes a PRIME fd or a
+ * wld_dmabuf_attributes with DRM_FORMAT_MOD_LINEAR, which is the only
+ * modifier context_query_modifiers() advertises.  Imported buffers are
+ * mapped into our GPU address space, may carry an offset, and are waited to
+ * idle before the engine or the CPU touches them.
+ *
+ * Fences: wait_fence(-1) probes support; wait_fence(fd) answers whether the
+ * sync_file is already readable (composition is on the CPU, so that is the
+ * only ordering that means anything -- callers defer on the descriptor and
+ * retry); export_fence flushes, waits and returns -1 ("already completed").
+ *
+ * There is no GPU blending and no read_pixels(): text and blend stay on the
+ * CPU paths.
  */
 
 #include "drm-private.h"
@@ -37,7 +48,11 @@
 
 #include <amdgpu.h>
 #include <amdgpu_drm.h>
+#include <drm_fourcc.h>
+#include <xf86drm.h>
 
+#include <errno.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -81,7 +96,7 @@ struct amdgpu_ctx {
 	uint64_t ib_va;
 	uint32_t *ib;
 	uint32_t ib_cdw;
-	amdgpu_bo_handle bos[IB_BOS];
+	struct amdgpu_buffer *bos[IB_BOS];
 	unsigned nbos;
 	/* Set when a submission failed or timed out: every later fill/copy
 	 * takes the CPU path instead. */
@@ -97,14 +112,22 @@ struct amdgpu_renderer {
 struct amdgpu_buffer {
 	struct buffer base;
 	struct amdgpu_ctx *context;
+	struct wld_exporter exporter;
+	struct wld_drm_layout layout;
 	amdgpu_bo_handle bo;
 	amdgpu_va_handle va_handle;
 	uint64_t va;
 	size_t size;
+	uint32_t gem_handle;
+	uint32_t offset;
+	bool imported;
 };
 
 #include "interface/buffer.h"
+#define CONTEXT_IMPLEMENTS_QUERY_MODIFIERS
 #include "interface/context.h"
+#define RENDERER_IMPLEMENTS_WAIT_FENCE
+#define RENDERER_IMPLEMENTS_EXPORT_FENCE
 #include "interface/renderer.h"
 #define DRM_DRIVER_NAME amdgpu
 #define DRM_DRIVER_REQUIRES_PCI true
@@ -125,6 +148,22 @@ report(const char *what, int ret)
 /**** Buffers and GPU address space ****/
 
 static bool
+va_alloc(struct amdgpu_ctx *context, size_t size, uint64_t alignment,
+         uint64_t *va, amdgpu_va_handle *va_handle)
+{
+	int ret;
+
+	ret = amdgpu_va_range_alloc(context->dev, amdgpu_gpu_va_range_general,
+	                            size, alignment, 0, va, va_handle, 0);
+	if (ret) {
+		report("amdgpu_va_range_alloc", ret);
+		*va_handle = NULL;
+		return false;
+	}
+	return true;
+}
+
+static bool
 alloc_bo(struct amdgpu_ctx *context, size_t size, uint64_t alignment,
          amdgpu_bo_handle *bo, amdgpu_va_handle *va_handle, uint64_t *addr)
 {
@@ -133,14 +172,8 @@ alloc_bo(struct amdgpu_ctx *context, size_t size, uint64_t alignment,
 	uint64_t va = 0;
 	int ret;
 
-	ret = amdgpu_va_range_alloc(context->dev, amdgpu_gpu_va_range_general,
-	                            rounded, alignment, 0, &va, va_handle,
-	                            0);
-	if (ret) {
-		report("amdgpu_va_range_alloc", ret);
-		*va_handle = NULL;
+	if (!va_alloc(context, rounded, alignment, &va, va_handle))
 		return false;
-	}
 
 	/* GTT without AMDGPU_GEM_CREATE_CPU_GTT_USWC: the CPU mapping is
 	 * cached, so the CPU render paths (blend, text, map) are fast and
@@ -186,6 +219,63 @@ free_bo(amdgpu_bo_handle bo, amdgpu_va_handle va_handle, size_t size,
 	amdgpu_bo_va_op(bo, 0, rounded, va, 0, AMDGPU_VA_OP_UNMAP);
 	amdgpu_bo_free(bo);
 	amdgpu_va_range_free(va_handle);
+}
+
+/**** Export ****/
+
+static bool
+buffer_handle(struct amdgpu_buffer *buffer, uint32_t *handle)
+{
+	if (!buffer->gem_handle) {
+		uint32_t gem;
+		int ret;
+
+		ret = amdgpu_bo_export(buffer->bo,
+		                       amdgpu_bo_handle_type_kms, &gem);
+		if (ret) {
+			report("amdgpu_bo_export(kms)", ret);
+			return false;
+		}
+		buffer->gem_handle = gem;
+		buffer->layout.num_planes = 1;
+		buffer->layout.handles[0] = gem;
+		buffer->layout.pitches[0] = buffer->base.base.pitch;
+		buffer->layout.offsets[0] = buffer->offset;
+		buffer->layout.modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+	}
+	*handle = buffer->gem_handle;
+	return true;
+}
+
+static bool
+export(struct wld_exporter *exporter, struct wld_buffer *base,
+       uint32_t type, union wld_object *object)
+{
+	struct amdgpu_buffer *buffer = amdgpu_buffer(base);
+	uint32_t handle;
+
+	(void)exporter;
+	switch (type) {
+	case WLD_DRM_OBJECT_HANDLE:
+		if (!buffer_handle(buffer, &handle))
+			return false;
+		object->u32 = handle;
+		return true;
+	case WLD_DRM_OBJECT_PRIME_FD:
+		return amdgpu_bo_export(buffer->bo,
+		                        amdgpu_bo_handle_type_dma_buf_fd,
+		                        (uint32_t *)&object->i) == 0;
+	case WLD_DRM_OBJECT_MODIFIER:
+		object->u64 = DRM_FORMAT_MOD_LINEAR;
+		return true;
+	case WLD_DRM_OBJECT_LAYOUT:
+		if (!buffer_handle(buffer, &handle))
+			return false;
+		object->ptr = &buffer->layout;
+		return true;
+	default:
+		return false;
+	}
 }
 
 /**** DRM driver ****/
@@ -313,6 +403,8 @@ context_create_buffer(struct wld_context *base,
 		return NULL;
 	}
 	buffer->size = (size_t)pitch * height;
+	buffer->exporter.export = &export;
+	wld_buffer_add_exporter(&buffer->base.base, &buffer->exporter);
 
 	return &buffer->base;
 }
@@ -323,10 +415,99 @@ context_import_buffer(struct wld_context *base,
                       uint32_t width, uint32_t height,
                       uint32_t format, uint32_t pitch)
 {
-	/* PRIME fd / dma-buf import is phase 3. */
-	(void)base; (void)type; (void)object; (void)width; (void)height;
-	(void)format; (void)pitch;
+	struct amdgpu_ctx *context = amdgpu_ctx(base);
+	struct amdgpu_bo_import_result result = { 0 };
+	struct amdgpu_buffer *buffer;
+	struct wld_dmabuf_attributes *attributes;
+	size_t map_size;
+	uint32_t fd, offset = 0;
+	uint64_t va;
+	int ret;
+
+	if (!buffer_layout_valid(width, height, format, pitch))
+		return NULL;
+
+	switch (type) {
+	case WLD_DRM_OBJECT_PRIME_FD:
+		fd = (uint32_t)object.i;
+		break;
+	case WLD_DRM_OBJECT_DMABUF:
+		attributes = object.ptr;
+		if (!attributes)
+			return NULL;
+		/* The only modifier context_query_modifiers() advertises. */
+		if (attributes->modifier != DRM_FORMAT_MOD_LINEAR)
+			return NULL;
+		if (attributes->pitch != pitch || attributes->offset % 4)
+			return NULL;
+		offset = attributes->offset;
+		fd = (uint32_t)attributes->fd;
+		break;
+	default:
+		return NULL;
+	}
+
+	ret = amdgpu_bo_import(context->dev,
+	                       amdgpu_bo_handle_type_dma_buf_fd, fd, &result);
+	if (ret) {
+		report("amdgpu_bo_import", ret);
+		return NULL;
+	}
+
+	/* Map the whole buffer into our GPU address space; the pixels start
+	 * at va + offset. */
+	map_size = ((size_t)offset + (size_t)pitch * height + 4095) &
+	           ~(size_t)4095;
+	if (map_size > result.alloc_size) {
+		fprintf(stderr, "wld: amdgpu: imported buffer is smaller than "
+		        "%ux%u at pitch %u\n", width, height, pitch);
+		goto error_bo;
+	}
+	if (!(buffer = calloc(1, sizeof *buffer)))
+		goto error_bo;
+	if (!va_alloc(context, map_size, 4096, &va, &buffer->va_handle))
+		goto error_buffer;
+	ret = amdgpu_bo_va_op(result.buf_handle, 0, map_size, va,
+	                      AMDGPU_VM_PAGE_READABLE |
+	                      AMDGPU_VM_PAGE_WRITEABLE,
+	                      AMDGPU_VA_OP_MAP);
+	if (ret) {
+		report("amdgpu_bo_va_op", ret);
+		goto error_va;
+	}
+
+	buffer_initialize(&buffer->base, &wld_buffer_impl,
+	                  width, height, format, pitch);
+	buffer->context = context;
+	buffer->bo = result.buf_handle;
+	buffer->va = va;
+	buffer->size = map_size;
+	buffer->offset = offset;
+	buffer->imported = true;
+	buffer->exporter.export = &export;
+	wld_buffer_add_exporter(&buffer->base.base, &buffer->exporter);
+	return &buffer->base;
+
+error_va:
+	amdgpu_va_range_free(buffer->va_handle);
+error_buffer:
+	free(buffer);
+error_bo:
+	amdgpu_bo_free(result.buf_handle);
 	return NULL;
+}
+
+int
+context_query_modifiers(struct wld_context *base, uint32_t format,
+                        uint64_t *modifiers, int max)
+{
+	(void)base;
+	if (format != WLD_FORMAT_ARGB8888 && format != WLD_FORMAT_XRGB8888)
+		return 0;
+	if (max < 1)
+		return 0;
+	modifiers[0] = DRM_FORMAT_MOD_LINEAR;
+	return 1;
 }
 
 void
@@ -354,7 +535,7 @@ bo_use(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer)
 	unsigned i;
 
 	for (i = 0; i < context->nbos; ++i)
-		if (context->bos[i] == buffer->bo)
+		if (context->bos[i] == buffer)
 			return;
 	if (context->nbos == IB_BOS) {
 		/* Full: finish this batch before adding to the next one. */
@@ -362,7 +543,7 @@ bo_use(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer)
 		if (context->broken)
 			return;
 	}
-	context->bos[context->nbos++] = buffer->bo;
+	context->bos[context->nbos++] = buffer;
 }
 
 /* Make room for n dwords, submitting what is queued if needed. */
@@ -487,7 +668,26 @@ context_flush(struct amdgpu_ctx *context)
 
 	handles[0] = context->ib_bo;
 	for (i = 0; i < context->nbos; ++i)
-		handles[i + 1] = context->bos[i];
+		handles[i + 1] = context->bos[i]->bo;
+
+	/* dma-bufs imported from another process may still carry the
+	 * exporter's implicit fences; the engine must not read them before
+	 * those signal. Explicit sync (syncobjs) is handled by the caller
+	 * deferring until the acquire fence is readable. */
+	for (i = 0; i < context->nbos; ++i) {
+		bool busy = false;
+
+		if (!context->bos[i]->imported)
+			continue;
+		ret = amdgpu_bo_wait_for_idle(context->bos[i]->bo,
+		                              FENCE_TIMEOUT_NS, &busy);
+		if (ret || busy) {
+			fprintf(stderr, "wld: amdgpu: imported buffer did "
+			        "not become idle\n");
+			goto error;
+		}
+	}
+
 	ret = amdgpu_bo_list_create(context->dev, context->nbos + 1, handles,
 	                            NULL, &list);
 
@@ -644,15 +844,17 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 	}
 	bo_use(context, dst);
 	if (!context->broken) {
+		uint64_t base = dst->va + dst->offset;
+
 		if (x == 0 && width * 4 == pitch) {
 			/* Whole rows: one contiguous fill. */
 			ok = emit_fill(context,
-			               dst->va + (uint64_t)y * pitch,
+			               base + (uint64_t)y * pitch,
 			               pitch * height, color);
 		} else {
 			for (row = 0; row < height && ok; ++row)
 				ok = emit_fill(context,
-				               dst->va +
+				               base +
 				               (uint64_t)(y + row) * pitch +
 				               (size_t)x * 4,
 				               width * 4, color);
@@ -705,11 +907,11 @@ renderer_copy_rectangle(struct wld_renderer *base, struct buffer *src_base,
 	dst_pitch = dst->base.base.pitch;
 	ok = !context->broken &&
 	     emit_rect(context,
-	               src->va + (uint64_t)src_y * src_pitch +
-	               (uint64_t)src_x * 4,
+	               src->va + src->offset +
+	               (uint64_t)src_y * src_pitch + (uint64_t)src_x * 4,
 	               src_pitch, src->base.base.height,
-	               dst->va + (uint64_t)dst_y * dst_pitch +
-	               (uint64_t)dst_x * 4,
+	               dst->va + dst->offset +
+	               (uint64_t)dst_y * dst_pitch + (uint64_t)dst_x * 4,
 	               dst_pitch, dst->base.base.height,
 	               width, height);
 	if (!ok)
@@ -736,6 +938,39 @@ renderer_flush(struct wld_renderer *base)
 	context_flush(renderer->context);
 }
 
+/*
+ * Negative fd: support probe. Our composition reads pixels on the CPU, so
+ * the only fence this renderer can honour is one that has already
+ * signalled; callers that get false defer on the descriptor in their event
+ * loop and retry, which is how swc synchronizes with client fences.
+ */
+bool
+renderer_wait_fence(struct wld_renderer *base, int fence_fd)
+{
+	struct pollfd pfd = { .fd = fence_fd, .events = POLLIN };
+	int ret;
+
+	(void)base;
+	if (fence_fd < 0)
+		return true;
+	do {
+		ret = poll(&pfd, 1, 0);
+	} while (ret < 0 && errno == EINTR);
+	return ret > 0 && (pfd.revents & POLLIN) &&
+	       !(pfd.revents & (POLLERR | POLLNVAL));
+}
+
+int
+renderer_export_fence(struct wld_renderer *base)
+{
+	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+
+	/* Submit and wait; once context_flush returns everything queued has
+	 * completed, which is what returning -1 reports. */
+	context_flush(renderer->context);
+	return -1;
+}
+
 void
 renderer_destroy(struct wld_renderer *base)
 {
@@ -753,6 +988,19 @@ buffer_map(struct buffer *base)
 	/* Complete queued GPU work before the CPU looks at the pixels. */
 	if (!buffer->context->broken)
 		context_flush(buffer->context);
+
+	/* An imported dma-buf can still be written by its exporter. */
+	if (buffer->imported) {
+		bool busy = false;
+
+		ret = amdgpu_bo_wait_for_idle(buffer->bo, FENCE_TIMEOUT_NS,
+		                              &busy);
+		if (ret || busy) {
+			fprintf(stderr, "wld: amdgpu: imported buffer is not "
+			        "idle for CPU access\n");
+			return false;
+		}
+	}
 
 	ret = amdgpu_bo_cpu_map(buffer->bo, &base->base.map);
 	if (ret) {
@@ -780,6 +1028,8 @@ buffer_destroy(struct buffer *base)
 
 	if (base->base.map)
 		amdgpu_bo_cpu_unmap(buffer->bo);
+	if (buffer->gem_handle)
+		drmCloseBufferHandle(buffer->context->fd, buffer->gem_handle);
 	free_bo(buffer->bo, buffer->va_handle, buffer->size, buffer->va);
 	free(buffer);
 }
