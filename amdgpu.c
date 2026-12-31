@@ -66,6 +66,7 @@
 #include <amdgpu.h>
 #include <amdgpu_drm.h>
 #include <drm_fourcc.h>
+#include <xf86drm.h>
 
 #include <errno.h>
 #include <poll.h>
@@ -133,10 +134,17 @@ struct amdgpu_ctx {
 		uint64_t copy_bytes;
 	} stats;
 	unsigned flush_origin;
+	/* Syncobj the kernel attaches the job fence to (SYNCOBJ_OUT chunk);
+	 * export_fence() hands out a sync_file for it and the wait happens
+	 * later, in buffer_map() or the next submission. */
+	uint32_t syncobj;
+	bool submitted;
 	/* Set when a submission failed or timed out: every later fill/copy
 	 * takes the CPU path instead. */
 	bool broken;
 };
+
+static bool context_wait(struct amdgpu_ctx *context);
 
 struct amdgpu_renderer {
 	struct wld_renderer base;
@@ -411,6 +419,10 @@ driver_create_context(int drm_fd)
 		context->cs = NULL;
 		goto error;
 	}
+	if (drmSyncobjCreate(drm_fd, 0, &context->syncobj) != 0) {
+		fprintf(stderr, "wld: amdgpu: drmSyncobjCreate failed\n");
+		goto error;
+	}
 
 	if (!alloc_bo(context, IB_DWORDS * sizeof(uint32_t), 4096,
 	              AMDGPU_GEM_DOMAIN_GTT, 0,
@@ -428,6 +440,8 @@ driver_create_context(int drm_fd)
 	return &context->base;
 
 error:
+	if (context->syncobj)
+		drmSyncobjDestroy(drm_fd, context->syncobj);
 	if (context->ib)
 		amdgpu_bo_cpu_unmap(context->ib_bo);
 	if (context->ib_bo)
@@ -649,6 +663,8 @@ context_destroy(struct wld_context *base)
 {
 struct amdgpu_ctx *context = amdgpu_ctx(base);
 
+	if (context->submitted)
+		context_wait(context);
 	if (getenv("WLD_AMDGPU_STATS")) {
 		unsigned o, subs = 0;
 		uint64_t wait = 0;
@@ -683,6 +699,8 @@ if (context->ib)
 	if (context->ib_bo)
 		free_bo(context->ib_bo, context->ib_va_handle,
 		        IB_DWORDS * sizeof(uint32_t), context->ib_va);
+	if (context->syncobj)
+		drmSyncobjDestroy(context->fd, context->syncobj);
 	if (context->cs)
 		amdgpu_cs_ctx_free(context->cs);
 	if (context->dev)
@@ -963,28 +981,18 @@ dump_ib(struct amdgpu_ctx *context)
 }
 
 static bool
-context_flush(struct amdgpu_ctx *context)
+context_submit(struct amdgpu_ctx *context)
 {
 	/* A scanout buffer with a shadow puts two BOs in the list. */
 	amdgpu_bo_handle handles[IB_BOS * 2 + 1];
-	struct amdgpu_cs_ib_info csib = { 0 };
-	struct amdgpu_cs_request request = { 0 };
-	struct amdgpu_cs_fence fence = { 0 };
-	amdgpu_bo_list_handle list = NULL;
-	uint32_t expired = 0;
+	struct drm_amdgpu_bo_list_entry entries[IB_BOS * 2 + 1];
+	struct drm_amdgpu_cs_chunk_ib ib_chunk = { 0 };
+	struct drm_amdgpu_cs_chunk_sem out_sem = { 0 };
+	struct drm_amdgpu_cs_chunk chunks[2];
+	uint32_t bo_list = 0;
+	uint64_t seq_no = 0;
 	unsigned i, nhandles = 1;
-	uint64_t t0;
 	int ret;
-
-	context->stats.calls[context->flush_origin & 3]++;
-	if (context->broken) {
-		context->ib_cdw = 0;
-		context->nbos = 0;
-		context->npending = 0;
-		return false;
-	}
-	if (!context->ib_cdw)
-		return true;
 
 	/* An IB packet must end on an 8 DW boundary (sdma_v4_0_ring_emit_ib). */
 	while (context->ib_cdw & 7)
@@ -1032,56 +1040,52 @@ context_flush(struct amdgpu_ctx *context)
 		}
 	}
 
-	ret = amdgpu_bo_list_create(context->dev, nhandles, handles,
-	                            NULL, &list);
+	/* Raw BO list: the SYNCOBJ_OUT chunk needs the raw submit path. */
+	for (i = 0; i < nhandles; ++i) {
+		uint32_t gem = 0;
 
-	csib.ib_mc_address = context->ib_va;
-	csib.size = context->ib_cdw;
-	request.ip_type = AMDGPU_HW_IP_DMA;
-	request.ip_instance = 0;
-	request.ring = 0;
-	request.resources = list;
-	request.number_of_ibs = 1;
-	request.ibs = &csib;
-
+		ret = amdgpu_bo_export(handles[i], amdgpu_bo_handle_type_kms,
+		                       &gem);
+		if (ret) {
+			report("amdgpu_bo_export", ret);
+			goto error;
+		}
+		entries[i].bo_handle = gem;
+		entries[i].bo_priority = 0;
+	}
+	ret = amdgpu_bo_list_create_raw(context->dev, nhandles, entries,
+	                                &bo_list);
 	if (ret) {
-		report("amdgpu_bo_list_create", ret);
+		report("amdgpu_bo_list_create_raw", ret);
 		goto error;
 	}
 
-	ret = amdgpu_cs_submit(context->cs, 0, &request, 1);
+	ib_chunk.va_start = context->ib_va;
+	ib_chunk.ib_bytes = context->ib_cdw * 4;
+	ib_chunk.ip_type = AMDGPU_HW_IP_DMA;
+	ib_chunk.ip_instance = 0;
+	ib_chunk.ring = 0;
+	chunks[0].chunk_id = AMDGPU_CHUNK_ID_IB;
+	chunks[0].length_dw = sizeof(ib_chunk) / 4;
+	chunks[0].chunk_data = (uint64_t)(uintptr_t)&ib_chunk;
+	out_sem.handle = context->syncobj;
+	chunks[1].chunk_id = AMDGPU_CHUNK_ID_SYNCOBJ_OUT;
+	chunks[1].length_dw = sizeof(out_sem) / 4;
+	chunks[1].chunk_data = (uint64_t)(uintptr_t)&out_sem;
+
+	ret = amdgpu_cs_submit_raw2(context->dev, context->cs, bo_list, 2,
+	                            chunks, &seq_no);
+	amdgpu_bo_list_destroy_raw(context->dev, bo_list);
 	if (ret) {
-		report("amdgpu_cs_submit", ret);
-		amdgpu_bo_list_destroy(list);
+		report("amdgpu_cs_submit_raw2", ret);
 		goto error;
 	}
 
-	fence.context = context->cs;
-	fence.ip_type = AMDGPU_HW_IP_DMA;
-	fence.ip_instance = 0;
-	fence.ring = 0;
-	fence.fence = request.seq_no;
 	context->stats.submits[context->flush_origin & 3]++;
-	t0 = monotonic_ns();
-	ret = amdgpu_cs_query_fence_status(&fence, FENCE_TIMEOUT_NS, 0,
-	                                   &expired);
-	context->stats.wait_ns[context->flush_origin & 3] +=
-	    monotonic_ns() - t0;
-	amdgpu_bo_list_destroy(list);
+	context->submitted = true;
 	context->ib_cdw = 0;
 	context->nbos = 0;
 	context->npending = 0;
-	if (ret) {
-		report("amdgpu_cs_query_fence_status", ret);
-		context->broken = true;
-		return false;
-	}
-	if (!expired) {
-		fprintf(stderr, "wld: amdgpu: SDMA fence timed out; filling "
-		        "and copying on the CPU from now on\n");
-		context->broken = true;
-		return false;
-	}
 	return true;
 
 error:
@@ -1090,6 +1094,48 @@ error:
 	context->npending = 0;
 	context->broken = true;
 	return false;
+}
+
+/* Wait for the last submission, if any. */
+static bool
+context_wait(struct amdgpu_ctx *context)
+{
+	uint64_t t0;
+	int ret;
+
+	if (!context->submitted)
+		return true;
+	t0 = monotonic_ns();
+	/* drmSyncobjWait takes an absolute CLOCK_MONOTONIC deadline. */
+	ret = drmSyncobjWait(context->fd, &context->syncobj, 1,
+	                     (int64_t)(t0 + FENCE_TIMEOUT_NS), 0, NULL);
+	context->stats.wait_ns[context->flush_origin & 3] +=
+	    monotonic_ns() - t0;
+	context->submitted = false;
+	if (ret) {
+		fprintf(stderr, "wld: amdgpu: SDMA fence timed out; filling "
+		        "and copying on the CPU from now on\n");
+		context->broken = true;
+		return false;
+	}
+	return true;
+}
+
+/* Submit whatever is queued and wait until it is done (CPU access paths). */
+static bool
+context_flush(struct amdgpu_ctx *context)
+{
+	context->stats.calls[context->flush_origin & 3]++;
+	if (context->broken) {
+		context->ib_cdw = 0;
+		context->nbos = 0;
+		context->npending = 0;
+		context->submitted = false;
+		return false;
+	}
+	if (context->ib_cdw && !context_submit(context))
+		return false;
+	return context_wait(context);
 }
 
 /**** CPU fallbacks ****/
@@ -1289,9 +1335,13 @@ renderer_flush(struct wld_renderer *base)
 {
 	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
 
-	renderer->context->flush_origin = 1;
-	context_flush(renderer->context);
-	renderer->context->flush_origin = 0;
+	/*
+	 * Queue only: the packets stay in the IB so the fills, copies and the
+	 * shadow->scanout copy queued by buffer_flush() go out together in one
+	 * submission, made by export_fence() (asynchronous, with a sync_file)
+	 * or by the next CPU access (buffer_map flushes and waits).
+	 */
+	renderer->context->stats.calls[1]++;
 }
 
 /*
@@ -1320,13 +1370,38 @@ int
 renderer_export_fence(struct wld_renderer *base)
 {
 	struct amdgpu_renderer *renderer = amdgpu_renderer(base);
+	struct amdgpu_ctx *context = renderer->context;
+	int fd = -1, ret;
 
-	/* Submit and wait; once context_flush returns everything queued has
-	 * completed, which is what returning -1 reports. */
-	renderer->context->flush_origin = 2;
-	context_flush(renderer->context);
-	renderer->context->flush_origin = 0;
-	return -1;
+	context->stats.calls[2]++;
+	if (context->broken)
+		return -1;
+	if (!context->ib_cdw) {
+		if (!context->submitted)
+			return -1;
+		/* Already finished? A deadline of now is a non-blocking check. */
+		if (drmSyncobjWait(context->fd, &context->syncobj, 1,
+		                   (int64_t)monotonic_ns(), 0, NULL) == 0) {
+			context->submitted = false;
+			return -1;
+		}
+	}
+
+	context->flush_origin = 2;
+	if (context->ib_cdw && !context_submit(context)) {
+		context->flush_origin = 0;
+		return -1;
+	}
+	ret = drmSyncobjExportSyncFile(context->fd, context->syncobj, &fd);
+	if (ret) {
+		/* No sync_file: wait here so the frame still presents. */
+		report("drmSyncobjExportSyncFile", ret);
+		context_wait(context);
+		context->flush_origin = 0;
+		return -1;
+	}
+	context->flush_origin = 0;
+	return fd;
 }
 
 void

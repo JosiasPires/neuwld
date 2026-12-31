@@ -14,6 +14,7 @@
 #include <drm_fourcc.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -305,13 +306,34 @@ main(void)
 			++fails;
 		}
 	}
+	/* export_fence submits the queued work and returns a real sync_file
+	 * that signals when it is done; with nothing pending it returns -1. */
 	wld_set_target_buffer(renderer, a);
 	wld_fill_rectangle(renderer, 0xff000000, 0, 0, 1, 1);
-	if (wld_export_fence(renderer) == -1)
-		++passes;
-	else {
-		printf("export_fence did not report completion\n");
-		++fails;
+	{
+		int fence = wld_export_fence(renderer);
+
+		if (fence >= 0) {
+			struct pollfd pfd = { .fd = fence, .events = POLLIN };
+			int ready = poll(&pfd, 1, 2000);
+
+			if (ready > 0 && (pfd.revents & POLLIN)) {
+				++passes;
+				if (wld_export_fence(renderer) == -1)
+					++passes;
+				else {
+					printf("export_fence with no work not -1\n");
+					++fails;
+				}
+			} else {
+				printf("export_fence sync_file not readable\n");
+				++fails;
+			}
+			close(fence);
+		} else {
+			printf("export_fence returned %d\n", fence);
+			++fails;
+		}
 	}
 
 	/* 8. An imported buffer maps on the CPU: our own dma-bufs are GTT
