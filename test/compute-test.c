@@ -54,7 +54,10 @@
 #include "../shaders/fill.bin.h"
 
 #define IB_MAX_DW 256
-#define DST_SIZE 16384 /* 16 groups * 64 threads * 16 bytes */
+#define DST_SIZE 16384 /* written by the dispatch: 16 groups * 64 * 16 bytes */
+#define GUARD_SIZE 4096 /* bytes after DST_SIZE that must not be touched */
+#define DST_TOTAL (DST_SIZE + GUARD_SIZE)
+#define INIT_PATTERN 0x5a5a5a5au /* prefill so writes are visible */
 #define FILL_VALUE 0xa5c3f00du
 #define FENCE_TIMEOUT_NS 2000000000ull
 
@@ -243,13 +246,16 @@ main(int argc, char **argv)
 	memset(shader.map, 0, shader.size);
 	memcpy(shader.map, fill_cs_code, sizeof(fill_cs_code));
 
-	r = bo_alloc(dev, &dst, DST_SIZE, AMDGPU_GEM_DOMAIN_VRAM,
+	r = bo_alloc(dev, &dst, DST_TOTAL, AMDGPU_GEM_DOMAIN_VRAM,
 	             AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED, 1);
 	if (r) {
 		printf("FAIL: dst BO: %s\n", strerror(-r));
 		goto out;
 	}
-	memset(dst.map, 0, dst.size);
+	/* prefill every byte (including the guard tail) with a pattern that
+	 * differs from both zero and the fill value */
+	for (size_t i = 0; i < dst.size; i += 4)
+		memcpy((uint8_t *)dst.map + i, &(uint32_t){ INIT_PATTERN }, 4);
 
 	r = bo_alloc(dev, &ib_bo, 4096, AMDGPU_GEM_DOMAIN_GTT, 0, 1);
 	if (r) {
@@ -340,8 +346,8 @@ main(int argc, char **argv)
 	printf("compute IB: %u dwords, fence signaled within %llu ms\n",
 	       ib.cdw, (unsigned long long)(FENCE_TIMEOUT_NS / 1000000));
 
-	/* verify every byte of the destination buffer on the CPU */
-	for (size_t i = 0; i < dst.size; i += 4) {
+	/* verify every byte written by the dispatch, then the guard tail */
+	for (size_t i = 0; i < DST_SIZE && !failed; i += 4) {
 		uint32_t v;
 
 		memcpy(&v, (const uint8_t *)dst.map + i, 4);
@@ -349,12 +355,24 @@ main(int argc, char **argv)
 			printf("FAIL: dst[%zu] = %08x, want %08x\n", i / 4, v,
 			       fill);
 			failed = 1;
-			break;
+		}
+	}
+	for (size_t i = DST_SIZE; i < DST_TOTAL && !failed; i += 4) {
+		uint32_t v;
+
+		memcpy(&v, (const uint8_t *)dst.map + i, 4);
+		if (v != INIT_PATTERN) {
+			printf("FAIL: guard[%zu] = %08x, want %08x "
+			       "(write outside the area)\n", (i - DST_SIZE) / 4,
+			       v, INIT_PATTERN);
+			failed = 1;
 		}
 	}
 	if (!failed) {
-		printf("PASS: %u bytes = %08x via GFX9 compute ring\n",
-		       (unsigned)DST_SIZE, fill);
+		printf("PASS: %u bytes = %08x via GFX9 compute ring; "
+		       "%u guard bytes stayed %08x\n",
+		       (unsigned)DST_SIZE, fill, (unsigned)GUARD_SIZE,
+		       INIT_PATTERN);
 		verified = 1;
 	}
 out:
