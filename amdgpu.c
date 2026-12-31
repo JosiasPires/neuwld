@@ -277,6 +277,8 @@ struct amdgpu_ctx {
 	unsigned flush_origin;
 	/* GPU timestamp trace (WLD_AMDGPU_GPU_TRACE=1). */
 	bool trace_enabled;
+	bool trace_compute;
+	bool trace_compute_start;
 	amdgpu_bo_handle trace_bo;
 	amdgpu_va_handle trace_va_handle;
 	uint64_t trace_va;
@@ -286,6 +288,7 @@ struct amdgpu_ctx {
 	int trace_open;
 	unsigned trace_fills0, trace_copies0, trace_dispatch0;
 	bool trace_scanout;
+	bool trace_scanout_pending;
 	struct {
 		bool valid, compute, export, scanout;
 		unsigned fills, copies, dispatches;
@@ -493,6 +496,8 @@ gpu_trace_init(struct amdgpu_ctx *context)
 	memset(map, 0, GPU_TRACE_BYTES);
 	context->trace_map = map;
 	context->trace_enabled = true;
+	context->trace_compute = !getenv("WLD_AMDGPU_GPU_TRACE_NO_COMPUTE");
+	context->trace_compute_start = !getenv("WLD_AMDGPU_GPU_TRACE_NO_COMPUTE_START");
 	context->trace_open = -1;
 	context->trace_mhz = 100.0;
 	{
@@ -526,6 +531,8 @@ gpu_trace_emit_ts(struct amdgpu_ctx *context, bool compute, uint64_t addr)
 
 	if (!context->trace_enabled)
 		return true;
+	if (compute && !context->trace_compute)
+		return true;
 	if (context->ib_cdw + (compute ? 8u : 3u) > IB_DWORDS)
 		return false;
 	p = context->ib + context->ib_cdw;
@@ -537,7 +544,7 @@ gpu_trace_emit_ts(struct amdgpu_ctx *context, bool compute, uint64_t addr)
 		 * clock counter).  Matches Mesa ac_emit_cp_release_mem for MEC:
 		 * soc15d.h PACKET3_RELEASE_MEM/EVENT_TYPE/EVENT_INDEX/
 		 * DATA_SEL; vega10_enum.h BOTTOM_OF_PIPE_TS=0x28. */
-		p[0] = (3u << 30) | (0x49u << 8) | 6u;
+		p[0] = (3u << 30) | (6u << 16) | (0x49u << 8);
 		p[1] = 0x28u | (5u << 8);
 		p[2] = (3u << 29) | (3u << 24);
 		p[3] = (uint32_t)addr;
@@ -1068,6 +1075,28 @@ gpu_trace_dump(struct amdgpu_ctx *context)
 			frame_first = frame_last = 0;
 		}
 	}
+	if (getenv("WLD_AMDGPU_GPU_TRACE_DUMP")) {
+		unsigned shown = 0;
+
+		for (i = 0; i < n; ++i) {
+			uint64_t start, end;
+
+			if (!context->trace_recs[i].valid)
+				continue;
+			start = context->trace_map[i * 2];
+			end = context->trace_map[i * 2 + 1];
+			if (end <= start)
+				continue;
+			fprintf(stderr, "wld: gpu-trace-rec %u %s%s%s fills=%u copies=%u disp=%u dur_us=%.1f\n",
+			        i, context->trace_recs[i].compute ? "compute" : "sdma",
+			        context->trace_recs[i].export ? " export" : "",
+			        context->trace_recs[i].scanout ? " scanout" : "",
+			        context->trace_recs[i].fills, context->trace_recs[i].copies,
+			        context->trace_recs[i].dispatches, (double)(end - start) * inv);
+			if (++shown >= 80)
+				break;
+		}
+	}
 	fprintf(stderr, "wld: amdgpu gpu-trace: batches=%u frames=%u mhz=%.3f"
 	        " | per-frame_us: compute=%.1f sdma=%.1f scanout=%.1f span=%.1f"
 	        " | per-batch_us: compute=%.1f sdma=%.1f scanout=%.1f"
@@ -1315,7 +1344,8 @@ batch_begin(struct amdgpu_ctx *context, enum amdgpu_batch engine)
 		context->trace_copies0 = context->stats.copies;
 		context->trace_dispatch0 = context->stats.compute_dispatches;
 		context->trace_scanout = false;
-		if (!gpu_trace_emit_ts(context, engine == BATCH_COMPUTE,
+		if ((engine != BATCH_COMPUTE || context->trace_compute_start) &&
+		    !gpu_trace_emit_ts(context, engine == BATCH_COMPUTE,
 		                       context->trace_va + (uint64_t)idx * 16)) {
 			context->broken = true;
 			return false;
@@ -1454,6 +1484,10 @@ emit_rect(struct amdgpu_ctx *context,
 			if (!ib_reserve(context, 14, dst_buffer,
 			                src_buffer))
 				return false;
+			if (context->trace_enabled && context->trace_scanout_pending) {
+				context->trace_scanout = true;
+				context->trace_scanout_pending = false;
+			}
 			if (transfer_hazard(context, s, s_end, d, d_end)) {
 				/* One-DWORD NOP drains the pending transfers. */
 				context->ib[context->ib_cdw++] = SDMA_OP_NOP;
@@ -1675,6 +1709,7 @@ context_submit(struct amdgpu_ctx *context)
 		    context->stats.compute_dispatches - context->trace_dispatch0;
 		context->trace_open = -1;
 	}
+	context->trace_scanout_pending = false;
 	context->last_fence.valid = true;
 	context->last_fence.ip_type = ib_chunk.ip_type;
 	context->last_fence.seq_no = seq_no;
@@ -2625,7 +2660,7 @@ buffer_flush(struct buffer *base)
 		context->stats.full_flushes++;
 		context->stats.copy_bytes += (uint64_t)width * height * 4;
 		if (context->trace_enabled)
-			context->trace_scanout = true;
+			context->trace_scanout_pending = true;
 		ok = !context->broken &&
 		     emit_rect(context, buffer, buffer->shadow_va, pitch, height,
 		               buffer, buffer->va + buffer->offset, pitch, height,
@@ -2643,7 +2678,7 @@ buffer_flush(struct buffer *base)
 
 			context->stats.copy_bytes += (uint64_t)w * h * 4;
 			if (context->trace_enabled)
-				context->trace_scanout = true;
+				context->trace_scanout_pending = true;
 			ok = !context->broken &&
 			     emit_rect(context, buffer,
 			               buffer->shadow_va + off, pitch, height,
