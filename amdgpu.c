@@ -1093,7 +1093,7 @@ gpu_trace_dump(struct amdgpu_ctx *context)
 			        context->trace_recs[i].scanout ? " scanout" : "",
 			        context->trace_recs[i].fills, context->trace_recs[i].copies,
 			        context->trace_recs[i].dispatches, (double)(end - start) * inv);
-			if (++shown >= 80)
+			if (++shown >= 500)
 				break;
 		}
 	}
@@ -1709,7 +1709,6 @@ context_submit(struct amdgpu_ctx *context)
 		    context->stats.compute_dispatches - context->trace_dispatch0;
 		context->trace_open = -1;
 	}
-	context->trace_scanout_pending = false;
 	context->last_fence.valid = true;
 	context->last_fence.ip_type = ib_chunk.ip_type;
 	context->last_fence.seq_no = seq_no;
