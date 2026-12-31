@@ -191,6 +191,15 @@ if drm.found()
       implicit_include_directories: false,
       override_options: ['b_ndebug=false'],
     )
+
+    # Needs a GFX9 Renoir/gfx90c compute ring; exits 77 (skip) elsewhere.
+    compute_test = executable('compute_test', 'test/compute-test.c',
+      dependencies: requires + requires_private,
+      c_args: ['-D_POSIX_C_SOURCE=200809L'],
+      implicit_include_directories: false,
+      override_options: ['b_ndebug=false'],
+    )
+    test('amdgpu_compute', compute_test, timeout: 30)
   endif
 endif
 
