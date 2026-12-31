@@ -529,6 +529,9 @@ out:
 }
 
 static const struct case_cfg cases[] = {
+	/* first: 1x1 (one active lane in a 64-thread wavefront) */
+	{ "argb_argb_1x1", 4, 4, 5, 4, 4, 7, 1, 1, 2, 2, 1, 1,
+	  0, 0, 0, 0, { { 0 } } },
 	/* odd width < 64: partial workgroup; odd offsets and padded pitches */
 	{ "argb_argb_63x17", 80, 28, 83, 96, 32, 101, 7, 4, 5, 6, 63, 17,
 	  0, 0, 0, 0, { { 0 } } },
@@ -538,9 +541,7 @@ static const struct case_cfg cases[] = {
 	  1, 0, 0, 0, { { 0 } } },
 	{ "xrgb_xrgb_63x17", 80, 28, 83, 96, 32, 101, 7, 4, 5, 6, 63, 17,
 	  1, 1, 0, 0, { { 0 } } },
-	/* 1x1, odd width crossing 64, 127 crossing two workgroups */
-	{ "argb_argb_1x1", 4, 4, 5, 4, 4, 7, 1, 1, 2, 2, 1, 1,
-	  0, 0, 0, 0, { { 0 } } },
+	/* odd width crossing 64, 127 crossing two workgroups */
 	{ "argb_argb_65x3", 70, 8, 71, 72, 8, 75, 3, 2, 4, 3, 65, 3,
 	  0, 0, 0, 0, { { 0 } } },
 	{ "argb_xrgb_127x2", 130, 6, 131, 132, 6, 133, 2, 1, 1, 2, 127, 2,
@@ -571,6 +572,7 @@ int
 main(int argc, char **argv)
 {
 	const char *path = argc > 1 ? argv[1] : "/dev/dri/renderD128";
+	const char *filter = argc > 2 ? argv[2] : NULL;
 	struct gpu g = { 0 };
 	struct amdgpu_gpu_info gi = { 0 };
 	struct drm_amdgpu_info_hw_ip gfx = { 0 }, comp = { 0 };
@@ -631,15 +633,22 @@ main(int argc, char **argv)
 		goto out;
 	}
 	memset(g.ib.map, 0, g.ib.size);
-	printf("shader %zu bytes (%zu dwords), %zu cases\n",
+	printf("shader %zu bytes (%zu dwords), %zu cases%s%s\n",
 	       sizeof(blend_region_cs_code),
 	       sizeof(blend_region_cs_code) / 4,
-	       sizeof(cases) / sizeof(cases[0]));
+	       sizeof(cases) / sizeof(cases[0]),
+	       filter ? ", filter " : "", filter ? filter : "");
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		if (filter && !strstr(cases[i].name, filter))
+			continue;
 		if (run_case(&g, &cases[i], 1) == 0)
 			++pass;
 		else
 			++fail;
+	}
+	if (pass + fail == 0) {
+		printf("FAIL: no case matched filter\n");
+		fail = 1;
 	}
 	printf("%u passed, %u failed\n", pass, fail);
 out:
