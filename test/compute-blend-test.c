@@ -458,14 +458,38 @@ out:
 static bool
 test_many_sources(struct wld_context *ctx, struct wld_renderer *renderer)
 {
-	enum { N = 70, W = 16, H = 8 };
+	enum { N = 70, W = 16, H = 12 };
 	struct wld_buffer *dst, *src[N];
-	uint32_t *ref, *sp = NULL;
-	int dp, spx;
+	uint32_t *ref, *sp[N];
+	int dp, spx = 0;
 	pixman_region32_t region;
 	bool ok = false;
 
 	memset(src, 0, sizeof src);
+	memset(sp, 0, sizeof sp);
+	/* Create, paint and snapshot all sources BEFORE queueing the target
+	 * work: mapping a source flushes the context, so doing it here keeps
+	 * the 70 blends in one compute batch (with the BO list limit forcing
+	 * a flush after 62 sources). */
+	for (int i = 0; i < N; ++i) {
+		uint32_t a = (i % 3 == 0) ? 0x40 :
+		             (i % 3 == 1) ? 0x80 : 0xff;
+		uint32_t c;
+
+		src[i] = wld_create_buffer(ctx, 8, 8, WLD_FORMAT_ARGB8888,
+		                           WLD_FLAG_MAP);
+		if (!src[i])
+			goto out;
+		c = (a << 24) | ((a * ((i * 37) & 0xff) / 255) << 16) |
+		    ((a * ((i * 53) & 0xff) / 255) << 8) |
+		    (a * ((i * 71) & 0xff) / 255);
+		if (!paint_color(src[i], c))
+			goto out;
+		spx = src[i]->pitch / 4;
+		sp[i] = calloc((size_t)spx * 8, 4);
+		if (!sp[i] || !snapshot(src[i], sp[i]))
+			goto out;
+	}
 	dst = wld_create_buffer(ctx, W, H, WLD_FORMAT_ARGB8888, WLD_FLAG_MAP);
 	if (!dst)
 		return false;
@@ -478,26 +502,9 @@ test_many_sources(struct wld_context *ctx, struct wld_renderer *renderer)
 	ref_fill(ref, dp, 0, 0, W, H, 0xff223344);
 	pixman_region32_init_rect(&region, 0, 0, 8, 8);
 	for (int i = 0; i < N; ++i) {
-		uint32_t a = (i % 3 == 0) ? 0x40 :
-		             (i % 3 == 1) ? 0x80 : 0xff;
-		uint32_t c;
-
-		src[i] = wld_create_buffer(ctx, 8, 8, WLD_FORMAT_ARGB8888,
-		                           WLD_FLAG_MAP);
-		if (!src[i])
-			goto out;
-		c = (a << 24) | (((a ? a : 0) * ((i * 37) & 0xff) / 255) << 16) |
-		    (((a ? a : 0) * ((i * 53) & 0xff) / 255) << 8) |
-		    ((a ? a : 0) * ((i * 71) & 0xff) / 255);
-		if (!paint_color(src[i], c))
-			goto out;
-		spx = src[i]->pitch / 4;
-		sp = realloc(sp, (size_t)spx * 8 * 4);
-		if (!sp || !snapshot(src[i], sp))
-			goto out;
 		wld_blend_region(renderer, src[i], (i * 3) % (W - 8),
 		                 (i * 5) % (H - 8), &region);
-		ref_blend(ref, dp, W, H, sp, spx, 8, 8, WLD_FORMAT_ARGB8888,
+		ref_blend(ref, dp, W, H, sp[i], spx, 8, 8, WLD_FORMAT_ARGB8888,
 		          WLD_FORMAT_ARGB8888, (i * 3) % (W - 8),
 		          (i * 5) % (H - 8), &region, NULL);
 	}
@@ -507,12 +514,14 @@ test_many_sources(struct wld_context *ctx, struct wld_renderer *renderer)
 		goto out;
 	ok = true;
 out:
-	free(sp);
 	free(ref);
-	for (int i = 0; i < N; ++i)
+	for (int i = 0; i < N; ++i) {
+		free(sp[i]);
 		if (src[i])
 			wld_buffer_unreference(src[i]);
-	wld_buffer_unreference(dst);
+	}
+	if (dst)
+		wld_buffer_unreference(dst);
 	return ok;
 }
 
