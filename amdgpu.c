@@ -774,12 +774,18 @@ transfer_note(struct amdgpu_ctx *context,
 {
 	unsigned max = sizeof(context->pending) / sizeof(context->pending[0]);
 
-	if (src < src_end && context->npending < max)
-		context->pending[context->npending++] =
-		    (typeof(context->pending[0])){ src, src_end, false };
-	if (dst < dst_end && context->npending < max)
-		context->pending[context->npending++] =
-		    (typeof(context->pending[0])){ dst, dst_end, true };
+	if (src < src_end && context->npending < max) {
+		context->pending[context->npending].start = src;
+		context->pending[context->npending].end = src_end;
+		context->pending[context->npending].write = false;
+		context->npending++;
+	}
+	if (dst < dst_end && context->npending < max) {
+		context->pending[context->npending].start = dst;
+		context->pending[context->npending].end = dst_end;
+		context->pending[context->npending].write = true;
+		context->npending++;
+	}
 }
 
 /*
