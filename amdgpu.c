@@ -128,7 +128,9 @@
  * packet per destination row.  A source pitch smaller than the copied width
  * is not a documented SDMA contract (ROCr requires X+width to fit the row).
  * The tile edge is selectable at runtime for measurement; 128, 256 and 512
- * are the supported values. */
+ * are the supported values.  The last 16 colours are kept in an LRU cache;
+ * evicting a tile first flushes and waits so no copy still reading it is
+ * reused. */
 #define SOLID_FILL_TILE_DEFAULT 256u
 #define SOLID_FILL_MAX 16u
 /* Buffers referenced by one submission (the IB itself is added separately). */
@@ -257,6 +259,7 @@ struct amdgpu_ctx {
 	uint32_t solid_tile;
 	uint32_t solid_pitch;
 	size_t solid_bytes;
+	uint64_t solid_clock;
 	/* Transfers queued since the last drain NOP (ordering.md): SDMA
 	 * transfers may overlap, so a new transfer that depends on one of
 	 * these needs a NOP first. */
@@ -271,6 +274,7 @@ struct amdgpu_ctx {
 		unsigned calls[4], submits[4];
 		uint64_t wait_ns[4];
 		unsigned drains, fills, copies;
+		unsigned solid_evictions;
 		unsigned full_flushes, partial_flushes;
 		uint64_t copy_bytes;
 		unsigned sdma_submits, compute_submits;
@@ -324,6 +328,7 @@ struct amdgpu_buffer {
 
 struct solid_fill {
 	uint32_t color;
+	uint64_t stamp;
 	amdgpu_va_handle va_handle;
 	uint64_t va;
 	struct amdgpu_buffer buf;
@@ -956,7 +961,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 			wait += context->stats.wait_ns[o];
 		}
 		fprintf(stderr, "wld: amdgpu stats: submits=%u "
-		        "wait_ms=%.1f drains=%u fills=%u copies=%u solid_tile=%u "
+		        "wait_ms=%.1f drains=%u fills=%u copies=%u solid_tile=%u solid_evictions=%u "
 		        "flush_full=%u flush_partial=%u copy_mb=%.1f "
 		        "| sdma/compute_submits=%u/%u compute_dispatches=%u "
 		        "blend_calls=%u gpu=%u cpu=%u blend_mpx=%.2f "
@@ -968,6 +973,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        subs, wait / 1e6,
 		        context->stats.drains, context->stats.fills,
 		        context->stats.copies, context->solid_tile,
+		        context->stats.solid_evictions,
 		        context->stats.full_flushes,
 		        context->stats.partial_flushes,
 		        context->stats.copy_bytes / (1024.0 * 1024.0),
@@ -1254,44 +1260,69 @@ emit_fill(struct amdgpu_ctx *context, struct amdgpu_buffer *buffer,
 static struct solid_fill *
 solid_fill_get(struct amdgpu_ctx *context, uint32_t color)
 {
-	struct solid_fill *solid;
-	unsigned i;
+	struct solid_fill *solid = NULL;
+	unsigned i, slot = SOLID_FILL_MAX;
+	bool reuse = false;
 
 	for (i = 0; i < SOLID_FILL_MAX; ++i) {
 		solid = context->solids[i];
-		if (solid && solid->color == color)
+		if (solid && solid->color == color) {
+			solid->stamp = ++context->solid_clock;
 			return solid;
+		}
 	}
-	for (i = 0; i < SOLID_FILL_MAX; ++i)
-		if (!context->solids[i])
+	for (i = 0; i < SOLID_FILL_MAX; ++i) {
+		if (!context->solids[i]) {
+			slot = i;
 			break;
-	if (i == SOLID_FILL_MAX)
-		return NULL;
-	solid = calloc(1, sizeof(*solid));
-	if (!solid)
-		return NULL;
-	solid->color = color;
-	memset(&solid->buf, 0, sizeof(solid->buf));
-	if (!alloc_bo(context, context->solid_bytes, 4096,
-	              AMDGPU_GEM_DOMAIN_GTT, 0,
-	              &solid->buf.bo, &solid->va_handle, &solid->va)) {
-		free(solid);
-		return NULL;
+		}
 	}
-	solid->buf.va = solid->va;
-	solid->buf.has_shadow = false;
-	solid->buf.imported = false;
+	if (slot == SOLID_FILL_MAX) {
+		/* Cache full: pick the least recently used colour.  The tile
+		 * may still be read by copies queued in the open IB or by an
+		 * earlier submission, so drain and wait before refilling it;
+		 * never reuse a tile while a copy still reads it. */
+		slot = 0;
+		for (i = 1; i < SOLID_FILL_MAX; ++i) {
+			if (context->solids[i]->stamp <
+			    context->solids[slot]->stamp)
+				slot = i;
+		}
+		if (!context_flush(context))
+			return NULL;
+		solid = context->solids[slot];
+		reuse = true;
+		context->stats.solid_evictions++;
+	} else {
+		solid = calloc(1, sizeof(*solid));
+		if (!solid)
+			return NULL;
+		if (!alloc_bo(context, context->solid_bytes, 4096,
+		              AMDGPU_GEM_DOMAIN_GTT, 0,
+		              &solid->buf.bo, &solid->va_handle, &solid->va)) {
+			free(solid);
+			return NULL;
+		}
+		solid->buf.va = solid->va;
+		solid->buf.has_shadow = false;
+		solid->buf.imported = false;
+	}
 	if (!emit_fill(context, &solid->buf, solid->va,
 	               context->solid_bytes, color)) {
-		free_bo(solid->buf.bo, solid->va_handle,
-		        context->solid_bytes, solid->va);
-		free(solid);
+		if (!reuse) {
+			free_bo(solid->buf.bo, solid->va_handle,
+			        context->solid_bytes, solid->va);
+			free(solid);
+		}
 		return NULL;
 	}
+	solid->color = color;
+	solid->stamp = ++context->solid_clock;
 	/* The first copy must not read the source before the fill retires. */
 	transfer_note(context, 0, 0, solid->va,
 	              solid->va + context->solid_bytes);
-	context->solids[i] = solid;
+	if (!reuse)
+		context->solids[slot] = solid;
 	return solid;
 }
 
