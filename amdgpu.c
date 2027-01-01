@@ -121,11 +121,15 @@
 
 /* Indirect buffer: 64 KiB of packets, submitted as one chunk. */
 #define IB_DWORDS (16 * 1024)
-/* Solid-colour fill source cache.  One 64 KiB contiguous BO per colour is
- * filled once with SDMA CONST_FILL; partial-width rectangles then become a
- * single COPY_LINEAR_SUBWIN with src_pitch=4 (rows overlap inside the solid
- * buffer), instead of one CONST_FILL packet per destination row. */
-#define SOLID_FILL_BYTES 65536u
+/* Solid-colour fill source cache.  One 512x512 contiguous BO per colour
+ * (valid row pitch = 512 pixels, >= every copy width) is filled once with
+ * SDMA CONST_FILL; partial-width rectangles are covered by COPY_LINEAR_SUBWIN
+ * blocks of at most 512x512 from that tile, instead of one CONST_FILL packet
+ * per destination row.  A source pitch smaller than the copied width is not
+ * a documented SDMA contract (ROCr requires X+width to fit the row). */
+#define SOLID_FILL_TILE 512u
+#define SOLID_FILL_PITCH (SOLID_FILL_TILE * 4u)
+#define SOLID_FILL_BYTES (SOLID_FILL_PITCH * SOLID_FILL_TILE)
 #define SOLID_FILL_MAX 16u
 /* Buffers referenced by one submission (the IB itself is added separately). */
 #define IB_BOS 64
@@ -2169,10 +2173,7 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 		uint64_t end = rows ? base + (uint64_t)height * pitch
 		                    : base + (uint64_t)(height - 1) * pitch +
 		                      (uint64_t)width * 4;
-		/* With src_pitch=4 the source rows overlap, so a solid source of
-		 * width + height pixels suffices for any rectangle. */
-		uint64_t src_span = (uint64_t)width * 4 +
-		                    (uint64_t)(height - 1) * 4;
+		uint32_t by, bx;
 		struct solid_fill *solid = NULL;
 
 		if (rows) {
@@ -2183,12 +2184,27 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 				               pitch * height, color);
 				transfer_note(context, 0, 0, base, end);
 			}
-		} else if (height >= 3 && src_span <= SOLID_FILL_BYTES &&
+		} else if (height >= 3 &&
 		           (solid = solid_fill_get(context, color))) {
-			/* One copy rect instead of height CONST_FILL packets. */
-			ok = emit_rect(context, &solid->buf, solid->va, 4, height,
-			               dst, base, pitch, dst->base.base.height,
-			               width, height);
+			/* Copy 512x512 blocks from the solid tile.  The source has a
+			 * valid pitch (512 >= block width) and enough rows. */
+			for (by = 0; by < height && ok; by += SOLID_FILL_TILE) {
+				uint32_t bh = height - by > SOLID_FILL_TILE ?
+				              SOLID_FILL_TILE : height - by;
+
+				for (bx = 0; bx < width && ok; bx += SOLID_FILL_TILE) {
+					uint32_t bw = width - bx > SOLID_FILL_TILE ?
+					              SOLID_FILL_TILE : width - bx;
+
+					ok = emit_rect(context, &solid->buf,
+					               solid->va, SOLID_FILL_PITCH,
+					               SOLID_FILL_TILE, dst,
+					               base + (uint64_t)by * pitch +
+					               (uint64_t)bx * 4,
+					               pitch, dst->base.base.height,
+					               bw, bh);
+				}
+			}
 		} else {
 			ok = fill_rect_begin(context, dst, base, end);
 			if (ok) {
