@@ -129,7 +129,7 @@
  * is not a documented SDMA contract (ROCr requires X+width to fit the row).
  * The tile edge is selectable at runtime for measurement; 128, 256 and 512
  * are the supported values. */
-#define SOLID_FILL_TILE_DEFAULT 512u
+#define SOLID_FILL_TILE_DEFAULT 256u
 #define SOLID_FILL_MAX 16u
 /* Buffers referenced by one submission (the IB itself is added separately). */
 #define IB_BOS 64
