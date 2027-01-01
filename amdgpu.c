@@ -121,15 +121,15 @@
 
 /* Indirect buffer: 64 KiB of packets, submitted as one chunk. */
 #define IB_DWORDS (16 * 1024)
-/* Solid-colour fill source cache.  One 512x512 contiguous BO per colour
- * (valid row pitch = 512 pixels, >= every copy width) is filled once with
+/* Solid-colour fill source cache.  One tile^2 contiguous BO per colour
+ * (valid row pitch = tile pixels, >= every copy width) is filled once with
  * SDMA CONST_FILL; partial-width rectangles are covered by COPY_LINEAR_SUBWIN
- * blocks of at most 512x512 from that tile, instead of one CONST_FILL packet
- * per destination row.  A source pitch smaller than the copied width is not
- * a documented SDMA contract (ROCr requires X+width to fit the row). */
-#define SOLID_FILL_TILE 512u
-#define SOLID_FILL_PITCH (SOLID_FILL_TILE * 4u)
-#define SOLID_FILL_BYTES (SOLID_FILL_PITCH * SOLID_FILL_TILE)
+ * blocks of at most tile x tile from that tile, instead of one CONST_FILL
+ * packet per destination row.  A source pitch smaller than the copied width
+ * is not a documented SDMA contract (ROCr requires X+width to fit the row).
+ * The tile edge is selectable at runtime for measurement; 128, 256 and 512
+ * are the supported values. */
+#define SOLID_FILL_TILE_DEFAULT 512u
 #define SOLID_FILL_MAX 16u
 /* Buffers referenced by one submission (the IB itself is added separately). */
 #define IB_BOS 64
@@ -254,6 +254,9 @@ struct amdgpu_ctx {
 	struct amdgpu_buffer *bos[IB_BOS];
 	unsigned nbos;
 	struct solid_fill *solids[SOLID_FILL_MAX];
+	uint32_t solid_tile;
+	uint32_t solid_pitch;
+	size_t solid_bytes;
 	/* Transfers queued since the last drain NOP (ordering.md): SDMA
 	 * transfers may overlap, so a new transfer that depends on one of
 	 * these needs a NOP first. */
@@ -701,6 +704,22 @@ driver_create_context(int drm_fd)
 	if (!ib_slot_init(context, &context->sib, AMDGPU_HW_IP_DMA))
 		goto error;
 
+	context->solid_tile = SOLID_FILL_TILE_DEFAULT;
+	{
+		const char *tile_env = getenv("WLD_AMDGPU_SOLID_TILE");
+
+		if (tile_env) {
+			char *end;
+			unsigned long v = strtoul(tile_env, &end, 0);
+
+			if (end != tile_env && !*end &&
+			    (v == 128 || v == 256 || v == 512))
+				context->solid_tile = (uint32_t)v;
+		}
+	}
+	context->solid_pitch = context->solid_tile * 4u;
+	context->solid_bytes = (size_t)context->solid_pitch * context->solid_tile;
+
 	compute_setup(context);
 
 	return &context->base;
@@ -937,7 +956,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 			wait += context->stats.wait_ns[o];
 		}
 		fprintf(stderr, "wld: amdgpu stats: submits=%u "
-		        "wait_ms=%.1f drains=%u fills=%u copies=%u "
+		        "wait_ms=%.1f drains=%u fills=%u copies=%u solid_tile=%u "
 		        "flush_full=%u flush_partial=%u copy_mb=%.1f "
 		        "| sdma/compute_submits=%u/%u compute_dispatches=%u "
 		        "blend_calls=%u gpu=%u cpu=%u blend_mpx=%.2f "
@@ -948,7 +967,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        "wait_ms=%.1f/%.1f/%.1f/%.1f\n",
 		        subs, wait / 1e6,
 		        context->stats.drains, context->stats.fills,
-		        context->stats.copies,
+		        context->stats.copies, context->solid_tile,
 		        context->stats.full_flushes,
 		        context->stats.partial_flushes,
 		        context->stats.copy_bytes / (1024.0 * 1024.0),
@@ -985,7 +1004,7 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		if (!solid)
 			continue;
 		free_bo(solid->buf.bo, solid->va_handle,
-		        SOLID_FILL_BYTES, solid->va);
+		        context->solid_bytes, solid->va);
 		free(solid);
 	}
 	ib_slot_fini(&context->cib);
@@ -1253,7 +1272,7 @@ solid_fill_get(struct amdgpu_ctx *context, uint32_t color)
 		return NULL;
 	solid->color = color;
 	memset(&solid->buf, 0, sizeof(solid->buf));
-	if (!alloc_bo(context, SOLID_FILL_BYTES, 4096,
+	if (!alloc_bo(context, context->solid_bytes, 4096,
 	              AMDGPU_GEM_DOMAIN_GTT, 0,
 	              &solid->buf.bo, &solid->va_handle, &solid->va)) {
 		free(solid);
@@ -1263,14 +1282,15 @@ solid_fill_get(struct amdgpu_ctx *context, uint32_t color)
 	solid->buf.has_shadow = false;
 	solid->buf.imported = false;
 	if (!emit_fill(context, &solid->buf, solid->va,
-	               SOLID_FILL_BYTES, color)) {
+	               context->solid_bytes, color)) {
 		free_bo(solid->buf.bo, solid->va_handle,
-		        SOLID_FILL_BYTES, solid->va);
+		        context->solid_bytes, solid->va);
 		free(solid);
 		return NULL;
 	}
 	/* The first copy must not read the source before the fill retires. */
-	transfer_note(context, 0, 0, solid->va, solid->va + SOLID_FILL_BYTES);
+	transfer_note(context, 0, 0, solid->va,
+	              solid->va + context->solid_bytes);
 	context->solids[i] = solid;
 	return solid;
 }
@@ -2186,19 +2206,19 @@ renderer_fill_rectangle(struct wld_renderer *base, uint32_t color,
 			}
 		} else if (height >= 3 &&
 		           (solid = solid_fill_get(context, color))) {
-			/* Copy 512x512 blocks from the solid tile.  The source has a
-			 * valid pitch (512 >= block width) and enough rows. */
-			for (by = 0; by < height && ok; by += SOLID_FILL_TILE) {
-				uint32_t bh = height - by > SOLID_FILL_TILE ?
-				              SOLID_FILL_TILE : height - by;
+			/* Copy tile x tile blocks from the solid tile.  The source has
+			 * a valid pitch (tile >= block width) and enough rows. */
+			for (by = 0; by < height && ok; by += context->solid_tile) {
+				uint32_t bh = height - by > context->solid_tile ?
+				              context->solid_tile : height - by;
 
-				for (bx = 0; bx < width && ok; bx += SOLID_FILL_TILE) {
-					uint32_t bw = width - bx > SOLID_FILL_TILE ?
-					              SOLID_FILL_TILE : width - bx;
+				for (bx = 0; bx < width && ok; bx += context->solid_tile) {
+					uint32_t bw = width - bx > context->solid_tile ?
+					              context->solid_tile : width - bx;
 
 					ok = emit_rect(context, &solid->buf,
-					               solid->va, SOLID_FILL_PITCH,
-					               SOLID_FILL_TILE, dst,
+					               solid->va, context->solid_pitch,
+					               context->solid_tile, dst,
 					               base + (uint64_t)by * pitch +
 					               (uint64_t)bx * 4,
 					               pitch, dst->base.base.height,
