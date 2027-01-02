@@ -224,6 +224,24 @@ enum amdgpu_batch {
 	BATCH_COMPUTE,
 };
 
+enum amdgpu_fallback_reason {
+	FALLBACK_SOURCE = 0,
+	FALLBACK_COMPUTE_OFF,
+	FALLBACK_BROKEN,
+	FALLBACK_SAME,
+	FALLBACK_FORMAT,
+	FALLBACK_SMALL,
+	FALLBACK_IB,
+	FALLBACK_BATCH,
+	FALLBACK_TRANSFORM,
+	FALLBACK_COUNT,
+};
+
+struct amdgpu_fallback_stat {
+	unsigned calls;
+	uint64_t pixels;
+};
+
 struct amdgpu_ctx {
 	struct wld_context base;
 	int fd;
@@ -285,6 +303,12 @@ struct amdgpu_ctx {
 		uint64_t scaled_pixels;
 		unsigned blend_switches, scaled_switches;
 		uint64_t switch_wait_ns;
+		struct amdgpu_fallback_stat blend_fb[FALLBACK_COUNT];
+		struct amdgpu_fallback_stat scaled_fb[FALLBACK_COUNT];
+		uint64_t blend_fb_total_pixels, scaled_fb_total_pixels;
+		uint64_t blend_fb_max_pixels, scaled_fb_max_pixels;
+		uint32_t blend_fb_src_format, blend_fb_dst_format;
+		uint32_t scaled_fb_src_format, scaled_fb_dst_format;
 	} stats;
 	unsigned flush_origin;
 	/* Syncobj the kernel attaches the job fence to (SYNCOBJ_OUT chunk);
@@ -509,22 +533,35 @@ compute_setup(struct amdgpu_ctx *context)
 	    "WLD_AMDGPU_MIN_PIXELS", COMPUTE_REGION_MIN_PIXELS);
 	context->compute_scaled_min_pixels = parse_min_pixels(
 	    "WLD_AMDGPU_SCALED_MIN_PIXELS", COMPUTE_SCALED_MIN_PIXELS);
-	if (!context->compute_supported)
+	if (!context->compute_supported) {
+		fprintf(stderr, "wld: amdgpu: compute_setup: disabled "
+		        "(compute_supported=false)\n");
 		return;
-	if (env && strcmp(env, "0") == 0)
+	}
+	if (env && strcmp(env, "0") == 0) {
+		fprintf(stderr, "wld: amdgpu: compute_setup: disabled "
+		        "(WLD_AMDGPU_COMPUTE=0)\n");
 		return;
-	if (!ib_slot_init(context, &context->cib, AMDGPU_HW_IP_COMPUTE))
+	}
+	if (!ib_slot_init(context, &context->cib, AMDGPU_HW_IP_COMPUTE)) {
+		fprintf(stderr, "wld: amdgpu: compute_setup: disabled "
+		        "(compute IB allocation failed)\n");
 		return;
+	}
 	if (!alloc_bo(context, SHADER_BO_SIZE, 4096, AMDGPU_GEM_DOMAIN_VRAM,
 	              AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED,
 	              &context->shader_bo, &context->shader_va_handle,
 	              &context->shader_va)) {
+		fprintf(stderr, "wld: amdgpu: compute_setup: disabled "
+		        "(shader BO allocation failed)\n");
 		ib_slot_fini(&context->cib);
 		return;
 	}
 	ret = amdgpu_bo_cpu_map(context->shader_bo, &map);
 	if (ret) {
 		report("amdgpu_bo_cpu_map(shader)", ret);
+		fprintf(stderr, "wld: amdgpu: compute_setup: disabled "
+		        "(shader BO map failed: %d)\n", ret);
 		free_bo(context->shader_bo, context->shader_va_handle,
 		        SHADER_BO_SIZE, context->shader_va);
 		context->shader_bo = NULL;
@@ -539,6 +576,10 @@ compute_setup(struct amdgpu_ctx *context)
 	amdgpu_bo_cpu_unmap(context->shader_bo);
 	context->scaled_shader_va = context->shader_va + SCALED_SHADER_OFFSET;
 	context->compute_enabled = true;
+	fprintf(stderr, "wld: amdgpu: compute_setup: enabled "
+	        "(min_pixels=%llu scaled_min_pixels=%llu)\n",
+	        (unsigned long long)context->compute_min_pixels,
+	        (unsigned long long)context->compute_scaled_min_pixels);
 }
 
 /* Address of the pixels the renderer should use: the shadow for scanout
@@ -670,16 +711,27 @@ driver_create_context(int drm_fd)
 	{
 		struct amdgpu_gpu_info gpu_info = { 0 };
 		struct drm_amdgpu_info_hw_ip comp_ip = { 0 };
+		int gpu_ret, comp_ret;
 
-		amdgpu_query_gpu_info(context->dev, &gpu_info);
-		amdgpu_query_hw_ip_info(context->dev, AMDGPU_HW_IP_COMPUTE, 0,
-		                        &comp_ip);
+		gpu_ret = amdgpu_query_gpu_info(context->dev, &gpu_info);
+		comp_ret = amdgpu_query_hw_ip_info(context->dev,
+		                                   AMDGPU_HW_IP_COMPUTE, 0,
+		                                   &comp_ip);
 		context->compute_supported =
 		    gpu_info.family_id == AMDGPU_FAMILY_RV &&
 		    gpu_info.chip_external_rev == 0x91 &&
 		    comp_ip.hw_ip_version_major == 9 &&
 		    comp_ip.hw_ip_version_minor == 0 &&
 		    (comp_ip.available_rings & 1);
+		fprintf(stderr, "wld: amdgpu: compute query: "
+		        "query_gpu_info=%d query_compute_ip=%d "
+		        "family=0x%x chip_external_rev=0x%x "
+		        "compute=%u.%u rings=0x%x supported=%d\n",
+		        gpu_ret, comp_ret, gpu_info.family_id,
+		        gpu_info.chip_external_rev,
+		        comp_ip.hw_ip_version_major,
+		        comp_ip.hw_ip_version_minor,
+		        comp_ip.available_rings, context->compute_supported);
 	}
 
 	ret = amdgpu_query_hw_ip_info(context->dev, AMDGPU_HW_IP_DMA, 0,
@@ -999,6 +1051,36 @@ struct amdgpu_ctx *context = amdgpu_ctx(base);
 		        context->stats.wait_ns[1] / 1e6,
 		        context->stats.wait_ns[2] / 1e6,
 		        context->stats.wait_ns[3] / 1e6);
+		fprintf(stderr, "wld: amdgpu stats fallback: "
+		        "blend(disabled=%u broken=%u source=%u same=%u format=%u small=%u ib=%u batch=%u) "
+		        "scaled(disabled=%u broken=%u source=%u same=%u format=%u small=%u ib=%u batch=%u transform=%u) "
+		        "pixels=%.2f/%.2f scaled_pixels=%.2f/%.2f "
+		        "fmt=%#x->%#x scaled_fmt=%#x->%#x\n",
+		        context->stats.blend_fb[FALLBACK_COMPUTE_OFF].calls,
+		        context->stats.blend_fb[FALLBACK_BROKEN].calls,
+		        context->stats.blend_fb[FALLBACK_SOURCE].calls,
+		        context->stats.blend_fb[FALLBACK_SAME].calls,
+		        context->stats.blend_fb[FALLBACK_FORMAT].calls,
+		        context->stats.blend_fb[FALLBACK_SMALL].calls,
+		        context->stats.blend_fb[FALLBACK_IB].calls,
+		        context->stats.blend_fb[FALLBACK_BATCH].calls,
+		        context->stats.scaled_fb[FALLBACK_COMPUTE_OFF].calls,
+		        context->stats.scaled_fb[FALLBACK_BROKEN].calls,
+		        context->stats.scaled_fb[FALLBACK_SOURCE].calls,
+		        context->stats.scaled_fb[FALLBACK_SAME].calls,
+		        context->stats.scaled_fb[FALLBACK_FORMAT].calls,
+		        context->stats.scaled_fb[FALLBACK_SMALL].calls,
+		        context->stats.scaled_fb[FALLBACK_IB].calls,
+		        context->stats.scaled_fb[FALLBACK_BATCH].calls,
+		        context->stats.scaled_fb[FALLBACK_TRANSFORM].calls,
+		        context->stats.blend_fb_total_pixels / 1e6,
+		        context->stats.blend_fb_max_pixels / 1e6,
+		        context->stats.scaled_fb_total_pixels / 1e6,
+		        context->stats.scaled_fb_max_pixels / 1e6,
+		        context->stats.blend_fb_src_format,
+		        context->stats.blend_fb_dst_format,
+		        context->stats.scaled_fb_src_format,
+		        context->stats.scaled_fb_dst_format);
 	}
 	if (context->shader_bo) {
 		free_bo(context->shader_bo, context->shader_va_handle,
@@ -1902,6 +1984,19 @@ blend_clip(struct wld_renderer *base, struct amdgpu_buffer *dst,
 	return true;
 }
 
+static uint64_t
+region_pixels(const pixman_region32_t *region)
+{
+	int nrects, i;
+	pixman_box32_t *rects = pixman_region32_rectangles(region, &nrects);
+	uint64_t pixels = 0;
+
+	for (i = 0; i < nrects; ++i)
+		pixels += (uint64_t)(rects[i].x2 - rects[i].x1) *
+		          (uint64_t)(rects[i].y2 - rects[i].y1);
+	return pixels;
+}
+
 static void
 renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
                       int32_t dst_x, int32_t dst_y,
@@ -1916,19 +2011,34 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 	uint64_t dst_base_va, src_base_va, pixels = 0;
 	uint32_t dst_pitch, src_pitch, flags, need;
 	bool src_xrgb, dst_xrgb;
+	enum amdgpu_fallback_reason reason = FALLBACK_SOURCE;
 	int i;
 
 	if (!dst || !region || !pixman_region32_not_empty(region))
 		return;
 	context->stats.blend_calls++;
-	if (src_base->base.impl != &wld_buffer_impl)
+	if (src_base->base.impl != &wld_buffer_impl) {
+		reason = FALLBACK_SOURCE;
 		goto cpu;
+	}
 	src = amdgpu_buffer(&src_base->base);
-	if (!context->compute_enabled || context->broken || src == dst)
+	if (!context->compute_enabled) {
+		reason = FALLBACK_COMPUTE_OFF;
 		goto cpu;
+	}
+	if (context->broken) {
+		reason = FALLBACK_BROKEN;
+		goto cpu;
+	}
+	if (src == dst) {
+		reason = FALLBACK_SAME;
+		goto cpu;
+	}
 	if (!blend_format_supported(dst->base.base.format) ||
-	    !blend_format_supported(src->base.base.format))
+	    !blend_format_supported(src->base.base.format)) {
+		reason = FALLBACK_FORMAT;
 		goto cpu;
+	}
 	if (!blend_clip(base, dst, src, dst_x, dst_y, region, &clip))
 		return;
 	rects = pixman_region32_rectangles(&clip, &nrects);
@@ -1937,11 +2047,13 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 		          (uint64_t)(rects[i].y2 - rects[i].y1);
 	if (pixels < context->compute_min_pixels || nrects == 0) {
 		pixman_region32_fini(&clip);
+		reason = FALLBACK_SMALL;
 		goto cpu;
 	}
 	need = (uint32_t)nrects * COMPUTE_DISPATCH_DWORDS;
 	if (!batch_begin(context, BATCH_COMPUTE)) {
 		pixman_region32_fini(&clip);
+		reason = FALLBACK_BATCH;
 		goto cpu;
 	}
 	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
@@ -1950,11 +2062,13 @@ renderer_blend_region(struct wld_renderer *base, struct buffer *src_base,
 		if (!context_flush(context) ||
 		    !batch_begin(context, BATCH_COMPUTE)) {
 			pixman_region32_fini(&clip);
+			reason = FALLBACK_BATCH;
 			goto cpu;
 		}
 	}
 	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
 		pixman_region32_fini(&clip);
+		reason = FALLBACK_IB;
 		goto cpu;
 	}
 	bo_use(context, dst);
@@ -2005,6 +2119,16 @@ cpu:
 	{
 		bool pending = context->ib_cdw > 0 || context->submitted;
 		uint64_t w0 = context->stats.wait_ns[3];
+		uint64_t fb_pixels = region_pixels(region);
+
+		context->stats.blend_fb[reason].calls++;
+		context->stats.blend_fb[reason].pixels += fb_pixels;
+		context->stats.blend_fb_total_pixels += fb_pixels;
+		if (fb_pixels > context->stats.blend_fb_max_pixels)
+			context->stats.blend_fb_max_pixels = fb_pixels;
+		context->stats.blend_fb_src_format = src_base->base.format;
+		if (dst)
+			context->stats.blend_fb_dst_format = dst->base.base.format;
 
 		/* If a submission failed, make sure whatever did reach the GPU is
 		 * done before pixman touches the same shadow memory. */
@@ -2041,21 +2165,38 @@ renderer_blend_scaled(struct wld_renderer *base, struct buffer *src_base,
 	int64_t m00, m02, m11, m12;
 	uint32_t dst_pitch, src_pitch, flags, need;
 	bool src_xrgb, dst_xrgb, overflow = false;
+	enum amdgpu_fallback_reason reason = FALLBACK_SOURCE;
 
 	if (!dst || !dst_rect || !src_rect ||
 	    !dst_rect->width || !dst_rect->height)
 		return;
 	context->stats.scaled_calls++;
-	if (src_base->base.impl != &wld_buffer_impl)
+	if (src_base->base.impl != &wld_buffer_impl) {
+		reason = FALLBACK_SOURCE;
 		goto cpu;
+	}
 	src = amdgpu_buffer(&src_base->base);
-	if (!context->compute_enabled || context->broken || src == dst)
+	if (!context->compute_enabled) {
+		reason = FALLBACK_COMPUTE_OFF;
 		goto cpu;
+	}
+	if (context->broken) {
+		reason = FALLBACK_BROKEN;
+		goto cpu;
+	}
+	if (src == dst) {
+		reason = FALLBACK_SAME;
+		goto cpu;
+	}
 	if (!blend_format_supported(dst->base.base.format) ||
-	    !blend_format_supported(src->base.base.format))
+	    !blend_format_supported(src->base.base.format)) {
+		reason = FALLBACK_FORMAT;
 		goto cpu;
-	if (!scaled_transform(&transform, dst_rect, src_rect))
+	}
+	if (!scaled_transform(&transform, dst_rect, src_rect)) {
+		reason = FALLBACK_TRANSFORM;
 		goto cpu;
+	}
 	m00 = transform.matrix[0][0];
 	m02 = transform.matrix[0][2];
 	m11 = transform.matrix[1][1];
@@ -2100,25 +2241,38 @@ renderer_blend_scaled(struct wld_renderer *base, struct buffer *src_base,
 			overflow = true;
 		pixels += (uint64_t)w * (uint64_t)h;
 	}
-	if (overflow || pixels < context->compute_scaled_min_pixels ||
-	    (uint64_t)nrects * COMPUTE_DISPATCH_DWORDS > IB_DWORDS) {
+	if (overflow) {
 		pixman_region32_fini(&clip);
+		reason = FALLBACK_TRANSFORM;
+		goto cpu;
+	}
+	if (pixels < context->compute_scaled_min_pixels) {
+		pixman_region32_fini(&clip);
+		reason = FALLBACK_SMALL;
+		goto cpu;
+	}
+	if ((uint64_t)nrects * COMPUTE_DISPATCH_DWORDS > IB_DWORDS) {
+		pixman_region32_fini(&clip);
+		reason = FALLBACK_IB;
 		goto cpu;
 	}
 	need = (uint32_t)nrects * COMPUTE_DISPATCH_DWORDS;
 	if (!batch_begin(context, BATCH_COMPUTE)) {
 		pixman_region32_fini(&clip);
+		reason = FALLBACK_BATCH;
 		goto cpu;
 	}
 	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
 		if (!context_flush(context) ||
 		    !batch_begin(context, BATCH_COMPUTE)) {
 			pixman_region32_fini(&clip);
+			reason = FALLBACK_BATCH;
 			goto cpu;
 		}
 	}
 	if (context->ib_cdw + need > IB_DWORDS || context->nbos + 2 > IB_BOS) {
 		pixman_region32_fini(&clip);
+		reason = FALLBACK_IB;
 		goto cpu;
 	}
 	bo_use(context, dst);
@@ -2165,6 +2319,16 @@ cpu:
 	{
 		bool pending = context->ib_cdw > 0 || context->submitted;
 		uint64_t w0 = context->stats.wait_ns[3];
+		uint64_t fb_pixels = (uint64_t)dst_rect->width * dst_rect->height;
+
+		context->stats.scaled_fb[reason].calls++;
+		context->stats.scaled_fb[reason].pixels += fb_pixels;
+		context->stats.scaled_fb_total_pixels += fb_pixels;
+		if (fb_pixels > context->stats.scaled_fb_max_pixels)
+			context->stats.scaled_fb_max_pixels = fb_pixels;
+		context->stats.scaled_fb_src_format = src_base->base.format;
+		if (dst)
+			context->stats.scaled_fb_dst_format = dst->base.base.format;
 
 		if (context->broken && context->submitted)
 			context_wait(context);
